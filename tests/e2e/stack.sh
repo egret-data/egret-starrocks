@@ -9,6 +9,12 @@
 # The functions are meant to be called in the order of this file.
 POLICY_ARGS=()
 SR_RUN_ARGS=()
+# PostgreSQL, pinned by tag and digest (docker buildx imagetools inspect, 2026-11-12), and its JDBC driver from
+# Maven Central, pinned by version and sha256 (its sha1 matches the .sha1 Maven Central publishes).
+PG_IMAGE=postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+PG_DRIVER=postgresql-42.7.8.jar
+PG_DRIVER_URL=https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.8/$PG_DRIVER
+PG_DRIVER_SHA256=2a32a9dcbc42d67a50ad3a0de5efd102c8d2be46720045f2cbd6689f160ab7c7
 STACK_CONTAINERS=("$NAME-sr" "$NAME-rest" "$NAME-s3")
 
 stack_cleanup() {
@@ -55,6 +61,27 @@ stack_iceberg_rest() {
         -e CATALOG_S3_ENDPOINT=http://s3:9000 -e CATALOG_S3_PATH__STYLE__ACCESS=true \
         -e AWS_ACCESS_KEY_ID=e2e -e AWS_SECRET_ACCESS_KEY=e2esecret -e AWS_REGION=us-east-1 \
         "$REST_IMAGE" >/dev/null
+}
+
+# PostgreSQL on the network as pg:5432, database sales, user postgres / pgsecret. The caller adds $NAME-pg to
+# STACK_CONTAINERS.
+stack_postgres() {
+    docker run -d --name "$NAME-pg" --network "$NET" --network-alias pg \
+        -e POSTGRES_PASSWORD=pgsecret -e POSTGRES_DB=sales "$PG_IMAGE" >/dev/null
+    for _ in $(seq 1 30); do
+        # Over TCP: the image's init server listens on the socket only, and restarts before it is ready.
+        docker exec "$NAME-pg" pg_isready -h 127.0.0.1 -U postgres -d sales >/dev/null 2>&1 && return 0
+        sleep 2
+    done
+    echo "Postgres never became ready" >&2
+    return 1
+}
+
+# stack_pg_driver <dir>: download the PostgreSQL JDBC driver into <dir> and check its sha256.
+stack_pg_driver() {
+    curl -sfL -o "$1/$PG_DRIVER" "$PG_DRIVER_URL"
+    echo "$PG_DRIVER_SHA256  $1/$PG_DRIVER" | shasum -a 256 -c - >/dev/null \
+        || { echo "$PG_DRIVER: sha256 mismatch" >&2; exit 1; }
 }
 
 # Take fe.conf and be.conf out of the image and edit them into $WORK.

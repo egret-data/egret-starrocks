@@ -29,8 +29,7 @@ WORK=$(mktemp -d)
 NET=$NAME-net
 REST_IMAGE=apache/iceberg-rest-fixture:1.10.1
 S3_IMAGE=rustfs/rustfs:1.0.1
-# Optional services, pinned by tag and digest (docker buildx imagetools inspect, 2026-11-12).
-PG_IMAGE=postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+# Optional services, pinned by tag and digest (docker buildx imagetools inspect, 2026-11-12). PG_IMAGE is in stack.sh.
 HIVE_IMAGE=apache/hive:4.0.1@sha256:5194161ef50b80875f937dff04936df047cbe894e9727ab8f0606349345b1bd3
 KAFKA_IMAGE=apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
 # Used by a later task: the in-namespace container.
@@ -96,18 +95,6 @@ stack_network
 stack_rustfs
 stack_iceberg_rest
 
-start_postgres() {
-    docker run -d --name "$NAME-pg" --network "$NET" --network-alias pg \
-        -e POSTGRES_PASSWORD=pgsecret -e POSTGRES_DB=sales "$PG_IMAGE" >/dev/null
-    for _ in $(seq 1 30); do
-        # Over TCP: the image's init server listens on the socket only, and restarts before it is ready.
-        docker exec "$NAME-pg" pg_isready -h 127.0.0.1 -U postgres -d sales >/dev/null 2>&1 && return 0
-        sleep 2
-    done
-    echo "Postgres never became ready" >&2
-    return 1
-}
-
 # The stock image cannot create an s3:// location ("Failed to create external path s3://..."): hive-conf/ adds
 # the S3A settings for RustFS, and HADOOP_OPTIONAL_TOOLS puts the hadoop-aws jars the image already ships on the
 # classpath, so no image is built.
@@ -172,7 +159,7 @@ wait_kafka() {
 }
 
 # A service starts only when a probe that needs it is not skipped. A missing service is an ERROR, not a skip.
-if ! skipped jdbc; then start_postgres; fi
+if ! skipped jdbc; then stack_postgres; fi
 if ! skipped hive; then start_hive_metastore; fi
 if ! skipped routine-load; then start_kafka; fi
 
@@ -197,19 +184,13 @@ stack_auditloader
 stack_wait_policies
 stack_wait_tags
 
-# The PostgreSQL JDBC driver, from Maven Central, pinned by version and sha256 (its sha1 matches the .sha1
-# Maven Central publishes). The canary serves it: the FE and the BE fetch driver_url themselves.
-PG_DRIVER=postgresql-42.7.8.jar
-PG_DRIVER_URL=https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.8/$PG_DRIVER
-PG_DRIVER_SHA256=2a32a9dcbc42d67a50ad3a0de5efd102c8d2be46720045f2cbd6689f160ab7c7
+# The PostgreSQL JDBC driver (stack.sh pins it). The canary serves it: the FE and the BE fetch driver_url themselves.
 
 # Postgres holds sales.orders (a schema is a database of a StarRocks JDBC catalog), the rows of ORDERS_ALL in
 # checks.py. The catalog is created as root, with the keys egret's renderer writes, on one line: C15 finds the
 # statement in the audit trail by its text.
 seed_jdbc() {
-    curl -sfL -o "$WORK/canary-files/$PG_DRIVER" "$PG_DRIVER_URL"
-    echo "$PG_DRIVER_SHA256  $WORK/canary-files/$PG_DRIVER" | shasum -a 256 -c - >/dev/null \
-        || { echo "$PG_DRIVER: sha256 mismatch" >&2; exit 1; }
+    stack_pg_driver "$WORK/canary-files"
     docker exec -i "$NAME-pg" psql -q -U postgres -d sales -v ON_ERROR_STOP=1 <<'SQL'
 CREATE SCHEMA sales;
 CREATE TABLE sales.orders (id BIGINT, region TEXT, email TEXT);
