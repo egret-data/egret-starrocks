@@ -38,6 +38,11 @@ def nonempty(result):
     return isinstance(result, list) and len(result) > 0
 
 
+def plan_text(result):
+    """An EXPLAIN result as its text: str() of the rows would escape the quotes in it."""
+    return "\n".join(str(row[0]) for row in result)
+
+
 def not_refused(result):
     """The statement got past every privilege check (it may still fail later, on the storage)."""
     return result != DENIED and not str(result).startswith("ERROR 52")
@@ -179,8 +184,8 @@ CHECKS = [
      lambda: text("root", TRADES_SQL.format(w="`\"TradingDate\"` IS NULL")), [(3,)]),
     ("root JDBC pg EXPLAIN quotes the column once", "0012",
      lambda: text("root", "EXPLAIN SELECT id FROM pg.public.trades WHERE `\"TradingDate\"` = '2026-12-03'"),
-     lambda r: isinstance(r, list) and "\"\"TradingDate\"\"" not in str(r)
-     and "(\"TradingDate\" = '2026-12-03')" in str(r)),
+     lambda r: isinstance(r, list) and "\"\"TradingDate\"\"" not in plan_text(r)
+     and "(\"TradingDate\" = '2026-12-03')" in plan_text(r)),
     ("root JDBC pg filter on lower-case column", "guard",
      lambda: text("root", "SELECT id, `\"TradingDate\"` FROM pg.public.trades WHERE id >= 2 ORDER BY id"),
      [(2, "2026-12-04"), (3, None)]),
