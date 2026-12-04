@@ -3,7 +3,7 @@
 #
 #   tests/e2e/run.sh <allin1-image>
 #
-# Starts, on a private docker network: RustFS (S3), an Iceberg REST catalog, the StarRocks image
+# Starts, on a private docker network: RustFS (S3), an Iceberg REST catalog, PostgreSQL, the StarRocks image
 # and, on the host, a fake Ranger Admin serving policies.py's policies. KEEP=1 leaves it all running.
 # The start-up steps are the functions of stack.sh.
 set -euo pipefail
@@ -28,7 +28,23 @@ RANGER_PID=
 
 # shellcheck source=stack.sh
 . "$HERE/stack.sh"
+STACK_CONTAINERS+=("$NAME-pg")
 trap stack_cleanup EXIT
+
+# A PostgreSQL table with mixed-case columns, as Airbyte and ORMs write them, read through a JDBC catalog `pg`.
+# The FE and the BE load the driver from a file:// URL inside the container.
+seed_jdbc() {
+    stack_pg_driver "$WORK"
+    docker exec "$NAME-sr" mkdir -p /opt/egret-e2e
+    docker cp -q "$WORK/$PG_DRIVER" "$NAME-sr:/opt/egret-e2e/$PG_DRIVER"
+    docker exec -i "$NAME-pg" psql -q -U postgres -d sales -v ON_ERROR_STOP=1 <<'SQL'
+CREATE TABLE public.trades (id INT, "TradingDate" VARCHAR(10), "Ticker" VARCHAR(8));
+INSERT INTO public.trades VALUES (1, '2026-12-03', 'AAA'), (2, '2026-12-04', 'BBB'), (3, NULL, 'CCC');
+SQL
+    root -e "CREATE EXTERNAL CATALOG pg PROPERTIES (\"type\" = \"jdbc\", \"user\" = \"postgres\", \"password\" = \"pgsecret\", \"jdbc_uri\" = \"jdbc:postgresql://pg:5432/sales\", \"driver_url\" = \"file:///opt/egret-e2e/$PG_DRIVER\", \"driver_class\" = \"org.postgresql.Driver\")"
+    root -N -e 'SELECT count(*) FROM pg.public.trades' | grep -qx 3 || { echo "pg.public.trades: not 3 rows" >&2; exit 1; }
+    echo "seeded pg.public.trades"
+}
 
 stack_venv
 PY=$HERE/.venv/bin/python
@@ -37,11 +53,13 @@ stack_fake_ranger
 stack_network
 stack_rustfs
 stack_iceberg_rest
+stack_postgres
 stack_conf
 stack_starrocks
 stack_wait_starrocks
 stack_bucket
 stack_seed
+seed_jdbc
 stack_auditloader
 stack_wait_policies
 stack_wait_tags

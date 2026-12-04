@@ -22,6 +22,7 @@ ORDERS_BOB = [(1, "us", None), (3, "us", None)]
 
 CUSTOMERS_SQL = "SELECT id, phone FROM default_catalog.demo.customers WHERE id >= {p} ORDER BY id"
 ORDERS_SQL = "SELECT id, region, email FROM ice.sales.orders WHERE id >= {p} ORDER BY id"
+TRADES_SQL = "SELECT id FROM pg.public.trades WHERE {w} ORDER BY id"
 
 
 S3 = ('"aws.s3.endpoint" = "http://s3:9000", "aws.s3.access_key" = "e2e", "aws.s3.secret_key" = "e2esecret", '
@@ -35,6 +36,11 @@ PIVOT_EMAIL = ("SELECT * FROM (SELECT id, email FROM ice.sales.orders) t "
 
 def nonempty(result):
     return isinstance(result, list) and len(result) > 0
+
+
+def plan_text(result):
+    """An EXPLAIN result as its text: str() of the rows would escape the quotes in it."""
+    return "\n".join(str(row[0]) for row in result)
 
 
 def not_refused(result):
@@ -165,6 +171,24 @@ CHECKS = [
      lambda: text("mallory", "CREATE MATERIALIZED VIEW demo.m_mv DISTRIBUTED BY HASH(id) REFRESH MANUAL "
                              "PROPERTIES ('replication_num' = '1') AS SELECT id, phone FROM demo.customers"),
      DENIED),
+    # Not a security check: a filter on a mixed-case PostgreSQL column (stored as `"TradingDate"`) is pushed down
+    # with the column quoted once, not as ""TradingDate"" (zero-length delimited identifier).
+    ("root JDBC pg filter = on mixed-case column", "0012",
+     lambda: text("root", TRADES_SQL.format(w="`\"TradingDate\"` = '2026-12-03'")), [(1,)]),
+    ("root JDBC pg filter BETWEEN on mixed-case column", "0012",
+     lambda: text("root", TRADES_SQL.format(w="`\"TradingDate\"` BETWEEN '2026-12-01' AND '2026-12-31'")),
+     [(1,), (2,)]),
+    ("root JDBC pg filter IN on mixed-case column", "0012",
+     lambda: text("root", TRADES_SQL.format(w="`\"TradingDate\"` IN ('2026-12-04')")), [(2,)]),
+    ("root JDBC pg filter IS NULL on mixed-case column", "0012",
+     lambda: text("root", TRADES_SQL.format(w="`\"TradingDate\"` IS NULL")), [(3,)]),
+    ("root JDBC pg EXPLAIN quotes the column once", "0012",
+     lambda: text("root", "EXPLAIN SELECT id FROM pg.public.trades WHERE `\"TradingDate\"` = '2026-12-03'"),
+     lambda r: isinstance(r, list) and "\"\"TradingDate\"\"" not in plan_text(r)
+     and "(\"TradingDate\" = '2026-12-03')" in plan_text(r)),
+    ("root JDBC pg filter on lower-case column", "guard",
+     lambda: text("root", "SELECT id, `\"TradingDate\"` FROM pg.public.trades WHERE id >= 2 ORDER BY id"),
+     [(2, "2026-12-04"), (3, None)]),
 ]
 
 

@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: egret <noreply@egret.local>
+Date: Fri, 4 Dec 2026 09:37:14 +0700
+Subject: [PATCH] Quote a JDBC filter column only when it is not already quoted
+
+PostgresSchemaResolver stores a column whose name is not all lower case
+under its quoted name ("TradingDate"). createJDBCTableColumns() keeps such
+a name as is, but createJDBCTableFilters() always wrapped the slot label in
+the identifier symbol, so a pushed-down predicate reached PostgreSQL as
+""TradingDate"" and failed with "zero-length delimited identifier".
+Selecting the column worked; filtering on it did not.
+
+Use one rule for both: wrap a column name in the identifier symbol unless it
+already starts and ends with it. The stored column names are unchanged, so
+queries on existing catalogs that name `"Col"` keep working. MySQL
+(backtick) names already quoted get the same treatment; an empty identifier
+(Oracle, SQL Server) still leaves names as they are.
+---
+ .../com/starrocks/planner/JDBCScanNode.java   | 22 +++--
+ .../planner/MySqlAndJDBCScanNodeTest.java     | 83 +++++++++++++++++++
+ 2 files changed, 97 insertions(+), 8 deletions(-)
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java b/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
+index 6ce8cc4c..52235c17 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
++++ b/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
+@@ -136,6 +136,18 @@ public class JDBCScanNode extends ScanNode {
+         return sb.toString();
+     }
+ 
++    // Quote a column name for the remote query, unless it is already quoted: the PostgreSQL schema resolver
++    // stores a mixed-case column as "Col", which must reach PostgreSQL as "Col" in the select list and in
++    // the pushed-down filters alike, not as ""Col"".
++    private static String wrapColumnWithIdentifier(String name, String identifier) {
++        if (name == null || identifier.isEmpty()
++                || (name.length() >= 2 * identifier.length()
++                && name.startsWith(identifier) && name.endsWith(identifier))) {
++            return name;
++        }
++        return identifier + name + identifier;
++    }
++
+     @Override
+     protected String debugString() {
+         MoreObjects.ToStringHelper helper = MoreObjects.toStringHelper(this);
+@@ -181,13 +193,7 @@ public class JDBCScanNode extends ScanNode {
+             if (!slot.isMaterialized()) {
+                 continue;
+             }
+-            String colName = slot.getColumn().getName();
+-            if (objectIdentifier.isEmpty() || (
+-                    colName.startsWith(objectIdentifier) && colName.endsWith(objectIdentifier))) {
+-                columns.add(colName);
+-            } else {
+-                columns.add(objectIdentifier + colName + objectIdentifier);
+-            }
++            columns.add(wrapColumnWithIdentifier(slot.getColumn().getName(), objectIdentifier));
+         }
+         // this happens when count(*)
+         if (columns.isEmpty()) {
+@@ -395,7 +401,7 @@ public class JDBCScanNode extends ScanNode {
+         for (SlotRef slotRef : slotRefs) {
+             SlotRef tmpRef = (SlotRef) slotRef.clone();
+             tmpRef.setTblName(null);
+-            tmpRef.setLabel(identifier + tmpRef.getLabel() + identifier);
++            tmpRef.setLabel(wrapColumnWithIdentifier(tmpRef.getLabel(), identifier));
+             sMap.put(slotRef, tmpRef);
+         }
+ 
+diff --git a/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java b/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
+index f2fa0375..fb7c40b9 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
+@@ -26,6 +26,7 @@ import com.starrocks.sql.ast.expression.BinaryType;
+ import com.starrocks.sql.ast.expression.CompoundPredicate;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.ast.expression.InPredicate;
++import com.starrocks.sql.ast.expression.IsNullPredicate;
+ import com.starrocks.sql.ast.expression.LargeStringLiteral;
+ import com.starrocks.sql.ast.expression.SlotRef;
+ import com.starrocks.sql.ast.expression.StringLiteral;
+@@ -612,4 +613,86 @@ public class MySqlAndJDBCScanNodeTest {
+         // Should wrap each part separately
+         Assertions.assertTrue(nodeString.contains("\"mydb\".\"public\".\"users\""), nodeString);
+     }
++
++    private JDBCScanNode createScanNodeWithFilters(String jdbcUri, List<Column> columns,
++                                                   List<Expr> conjuncts) throws DdlException {
++        Map<String, String> properties = Maps.newHashMap();
++        properties.put("user", "root");
++        properties.put("password", "123456");
++        properties.put("jdbc_uri", jdbcUri);
++        properties.put("driver_url", "driver_url");
++        properties.put("checksum", "checksum");
++        properties.put("driver_class", "driver_class");
++        JDBCTable table = new JDBCTable(1, "t", columns, properties);
++        TupleDescriptor tupleDesc = new TupleDescriptor(new TupleId(1));
++        tupleDesc.setTable(table);
++        for (int i = 0; i < columns.size(); i++) {
++            tupleDesc.addSlot(createSlotDescriptor(i + 1, columns.get(i)));
++        }
++        JDBCScanNode scanNode = new JDBCScanNode(new PlanNodeId(1), tupleDesc, table);
++        scanNode.getConjuncts().addAll(conjuncts);
++        scanNode.computeColumnsAndFilters();
++        return scanNode;
++    }
++
++    private SlotRef columnRef(int slotId, Column column) {
++        return new SlotRef(column.getName(), createSlotDescriptor(slotId, column));
++    }
++
++    @Test
++    public void testPostgreSQLFilterOnMixedCaseColumnIsQuotedOnce() throws DdlException {
++        // PostgresSchemaResolver stores a mixed-case column under its quoted name
++        Column mixed = new Column("\"TradingDate\"", VarcharType.VARCHAR);
++        Column lower = new Column("loaded_at", VarcharType.VARCHAR);
++        SlotRef mixedRef = columnRef(1, mixed);
++        SlotRef lowerRef = columnRef(2, lower);
++        List<Expr> conjuncts = Lists.newArrayList(
++                new BinaryPredicate(BinaryType.EQ, mixedRef, StringLiteral.create("2026-12-03")),
++                new BetweenPredicate(mixedRef, StringLiteral.create("a"), StringLiteral.create("z"), false),
++                new InPredicate(mixedRef, Lists.newArrayList(StringLiteral.create("x"), StringLiteral.create("y")),
++                        false),
++                new IsNullPredicate(mixedRef, false),
++                new BinaryPredicate(BinaryType.GE, lowerRef, StringLiteral.create("2026-12-03")));
++
++        JDBCScanNode scanNode = createScanNodeWithFilters("jdbc:postgresql://localhost:5432/db",
++                Lists.newArrayList(mixed, lower), conjuncts);
++
++        String nodeString = scanNode.getExplainString();
++        Assertions.assertTrue(nodeString.contains("SELECT \"TradingDate\", \"loaded_at\" FROM \"t\" WHERE " +
++                "(\"TradingDate\" = '2026-12-03') AND " +
++                "(\"TradingDate\" BETWEEN 'a' AND 'z') AND " +
++                "(\"TradingDate\" IN ('x', 'y')) AND " +
++                "(\"TradingDate\" IS NULL) AND " +
++                "(\"loaded_at\" >= '2026-12-03')\n"), nodeString);
++        Assertions.assertFalse(nodeString.contains("\"\"TradingDate\"\""), nodeString);
++    }
++
++    @Test
++    public void testMySQLFilterOnBacktickedColumnIsQuotedOnce() throws DdlException {
++        Column quoted = new Column("`select`", VarcharType.VARCHAR);
++        Column plain = new Column("col", VarcharType.VARCHAR);
++        List<Expr> conjuncts = Lists.newArrayList(
++                new BinaryPredicate(BinaryType.EQ, columnRef(1, quoted), StringLiteral.create("a")),
++                new BinaryPredicate(BinaryType.EQ, columnRef(2, plain), StringLiteral.create("b")));
++
++        JDBCScanNode scanNode = createScanNodeWithFilters("jdbc:mysql://localhost:3306",
++                Lists.newArrayList(quoted, plain), conjuncts);
++
++        String nodeString = scanNode.getExplainString();
++        Assertions.assertTrue(nodeString.contains(
++                "SELECT `select`, `col` FROM `t` WHERE (`select` = 'a') AND (`col` = 'b')\n"), nodeString);
++    }
++
++    @Test
++    public void testSqlServerFilterIsNotQuoted() throws DdlException {
++        Column col = new Column("Col", VarcharType.VARCHAR);
++        List<Expr> conjuncts = Lists.newArrayList(
++                new BinaryPredicate(BinaryType.EQ, columnRef(1, col), StringLiteral.create("a")));
++
++        JDBCScanNode scanNode = createScanNodeWithFilters("jdbc:sqlserver://localhost:1433;databaseName=db",
++                Lists.newArrayList(col), conjuncts);
++
++        String nodeString = scanNode.getExplainString();
++        Assertions.assertTrue(nodeString.contains("SELECT Col FROM t WHERE (Col = 'a')\n"), nodeString);
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+
