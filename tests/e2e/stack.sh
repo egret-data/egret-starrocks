@@ -77,9 +77,10 @@ stack_postgres() {
     return 1
 }
 
-# stack_pg_driver <dir>: download the PostgreSQL JDBC driver into <dir> and check its sha256.
+# stack_pg_driver <dir>: download the PostgreSQL JDBC driver into <dir> and check its sha256. Maven Central
+# answers an error now and then (a tag build failed on one with curl exit 22): retry before failing the run.
 stack_pg_driver() {
-    curl -sfL -o "$1/$PG_DRIVER" "$PG_DRIVER_URL"
+    curl -sSfL --retry 4 --retry-all-errors --retry-delay 5 -o "$1/$PG_DRIVER" "$PG_DRIVER_URL"
     echo "$PG_DRIVER_SHA256  $1/$PG_DRIVER" | shasum -a 256 -c - >/dev/null \
         || { echo "$PG_DRIVER: sha256 mismatch" >&2; exit 1; }
 }
