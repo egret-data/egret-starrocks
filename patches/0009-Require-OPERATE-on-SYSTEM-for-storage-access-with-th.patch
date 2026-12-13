@@ -1,7 +1,7 @@
-From 3662f410d0874501e03a1b6f9623da8c6863d7fe Mon Sep 17 00:00:00 2001
+From dd2d0f04c557207b484b39bc949c6519e68b6d5d Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH 9/9] Require OPERATE on SYSTEM for storage access with the
+Subject: [PATCH] Require OPERATE on SYSTEM for storage access with the
  cluster's identity
 
 BROKER LOAD, EXPORT, SELECT ... INTO OUTFILE and CREATE EXTERNAL TABLE ...
@@ -36,7 +36,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
 new file mode 100644
-index 00000000000..3208c8099ef
+index 00000000..3208c809
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
 @@ -0,0 +1,156 @@
@@ -197,7 +197,7 @@ index 00000000000..3208c8099ef
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 75e8fbab952..6f8ddd751b3 100644
+index 86f8ee29..8506caae 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -24,10 +24,12 @@ import com.starrocks.authorization.ObjectType;
@@ -213,7 +213,7 @@ index 75e8fbab952..6f8ddd751b3 100644
  import com.starrocks.catalog.Function;
  import com.starrocks.catalog.FunctionName;
  import com.starrocks.catalog.FunctionSearchDesc;
-@@ -256,12 +258,14 @@ import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
+@@ -270,12 +272,14 @@ import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
@@ -225,10 +225,10 @@ index 75e8fbab952..6f8ddd751b3 100644
  import org.apache.logging.log4j.Logger;
  
 +import java.util.ArrayList;
+ import java.util.HashSet;
  import java.util.List;
  import java.util.Map;
- import java.util.Set;
-@@ -290,6 +294,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -305,6 +309,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
      @Override
      public Void visitQueryStatement(QueryStatement statement, ConnectContext context) {
          checkSelectTableAction(context, statement, Lists.newArrayList());
@@ -240,7 +240,7 @@ index 75e8fbab952..6f8ddd751b3 100644
  
          List<HintNode> hintNodes = null;
          if (statement.getQueryRelation() instanceof SelectRelation) {
-@@ -514,6 +523,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -670,6 +679,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitLoadStatement(LoadStmt statement, ConnectContext context) {
@@ -252,7 +252,7 @@ index 75e8fbab952..6f8ddd751b3 100644
          // check resource privilege
          if (null != statement.getResourceDesc()) {
              String resourceName = statement.getResourceDesc().getName();
-@@ -1785,6 +1799,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2045,6 +2059,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitCreateTableStatement(CreateTableStmt statement, ConnectContext context) {
@@ -265,7 +265,7 @@ index 75e8fbab952..6f8ddd751b3 100644
          String catalog = statement.getCatalogName();
          if (catalog == null) {
              catalog = context.getCurrentCatalog();
-@@ -2477,6 +2497,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2771,6 +2791,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
                      context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
                      PrivilegeType.EXPORT.name(), ObjectType.TABLE.name(), statement.getTableName());
          }
@@ -276,7 +276,7 @@ index 75e8fbab952..6f8ddd751b3 100644
      }
  
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
-index b87af5915c3..cb3037039e9 100644
+index b87af591..cb303703 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 @@ -187,6 +187,10 @@ public class OutFileClause implements ParseNode {
@@ -292,7 +292,7 @@ index b87af5915c3..cb3037039e9 100644
      }
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 new file mode 100644
-index 00000000000..5ddd6efb20b
+index 00000000..5ddd6efb
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 @@ -0,0 +1,183 @@
@@ -480,7 +480,7 @@ index 00000000000..5ddd6efb20b
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-index b716ea3459e..8841205297b 100644
+index fa5c18a9..0f1c19c5 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 @@ -2308,11 +2308,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
@@ -512,10 +512,10 @@ index b716ea3459e..8841205297b 100644
                  "Access denied; you need (at least one of) the EXPORT privilege(s) on TABLE tbl1 for this operation";
          verifyGrantRevoke(
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 3dec6119317..a696fc592b1 100644
+index b9cf5751..1046492c 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -282,6 +282,10 @@ public enum ErrorCode {
+@@ -284,6 +284,10 @@ public enum ErrorCode {
      ERR_ACCESS_DENIED_EXPLAIN_COSTS_UNDER_POLICY(5213, new byte[] {'4', '2', '0', '0', '0'},
              "Access denied; EXPLAIN COSTS shows the column statistics of the whole table %s, and a row access or " +
                      "column masking policy applies to that table for this user"),

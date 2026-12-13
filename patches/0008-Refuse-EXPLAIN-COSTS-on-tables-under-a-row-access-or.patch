@@ -1,8 +1,8 @@
-From 14e1107fb598aae8b7fc134ec17070b6c2fc900b Mon Sep 17 00:00:00 2001
+From 64e5335af8866614c83fe5e6959ec7ca0b41e0cd Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH 8/9] Refuse EXPLAIN COSTS on tables under a row access or
- masking policy
+Subject: [PATCH] Refuse EXPLAIN COSTS on tables under a row access or masking
+ policy
 
 EXPLAIN COSTS prints the optimizer's column statistics of every table a
 statement reads: minimum, maximum, null fraction and distinct count over
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
 new file mode 100644
-index 00000000000..c1bf3efbce1
+index 00000000..c1bf3efb
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
 @@ -0,0 +1,54 @@
@@ -86,7 +86,7 @@ index 00000000000..c1bf3efbce1
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 74aaedff377..75e8fbab952 100644
+index b010a03a..86f8ee29 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
@@ -97,7 +97,7 @@ index 74aaedff377..75e8fbab952 100644
  import com.starrocks.authorization.ObjectType;
  import com.starrocks.authorization.PrivilegeBuiltinConstants;
  import com.starrocks.authorization.PrivilegeException;
-@@ -281,6 +282,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -296,6 +297,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      public void check(StatementBase statement, ConnectContext context) {
          visit(statement, context);
@@ -107,7 +107,7 @@ index 74aaedff377..75e8fbab952 100644
      // --------------------------------- Query Statement -------------------------------------
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 new file mode 100644
-index 00000000000..443d2279059
+index 00000000..443d2279
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 @@ -0,0 +1,129 @@
@@ -241,10 +241,10 @@ index 00000000000..443d2279059
 +    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index d32840d3da3..3dec6119317 100644
+index 2c4e0605..b9cf5751 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -279,6 +279,9 @@ public enum ErrorCode {
+@@ -281,6 +281,9 @@ public enum ErrorCode {
      ERR_ACCESS_DENIED_MV_UNDER_POLICY(5212, new byte[] {'4', '2', '0', '0', '0'},
              "Access denied; materialized view %s cannot read table %s: a row access or column masking policy " +
                      "applies to that table for user %s, and a materialized view stores data without the policy"),

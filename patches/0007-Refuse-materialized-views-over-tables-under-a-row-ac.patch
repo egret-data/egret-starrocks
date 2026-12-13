@@ -1,8 +1,8 @@
-From 01a1e094a5c66d96ad79717e1103dcfc471f3bc8 Mon Sep 17 00:00:00 2001
+From a22d4884f6d5957588fe8b10708995143aa353b2 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 20:06:37 +0700
-Subject: [PATCH 7/9] Refuse materialized views over tables under a row access
- or masking policy
+Subject: [PATCH] Refuse materialized views over tables under a row access or
+ masking policy
 
 A materialized view's refresh reads its base tables without the row access
 and column masking policies of the user it runs as, and stores the result.
@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/MaterializedViewPolicyCheckTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index 0d72c522ba2..8bea1fa02b0 100644
+index 1d2a7c5f..ef72637e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-@@ -233,7 +233,12 @@ public class ColumnPrivilege {
+@@ -234,7 +234,12 @@ public class ColumnPrivilege {
          }
      }
  
@@ -46,7 +46,7 @@ index 0d72c522ba2..8bea1fa02b0 100644
          }
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/MaterializedViewPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/MaterializedViewPolicyCheck.java
 new file mode 100644
-index 00000000000..90296720ae3
+index 00000000..90296720
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/MaterializedViewPolicyCheck.java
 @@ -0,0 +1,42 @@
@@ -93,7 +93,7 @@ index 00000000000..90296720ae3
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/scheduler/MVTaskRunProcessor.java b/fe/fe-core/src/main/java/com/starrocks/scheduler/MVTaskRunProcessor.java
-index 664143e3817..4de50b21f58 100644
+index b265f3d9..b2f72956 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/scheduler/MVTaskRunProcessor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/scheduler/MVTaskRunProcessor.java
 @@ -21,9 +21,12 @@ import com.google.common.base.Strings;
@@ -109,7 +109,7 @@ index 664143e3817..4de50b21f58 100644
  import com.starrocks.common.Config;
  import com.starrocks.common.FeConstants;
  import com.starrocks.common.StarRocksException;
-@@ -357,6 +360,12 @@ public class MVTaskRunProcessor extends BaseTaskRunProcessor implements MVRefres
+@@ -366,6 +369,12 @@ public class MVTaskRunProcessor extends BaseTaskRunProcessor implements MVRefres
      public Constants.TaskRunState doProcessTaskRun(TaskRunContext taskRunContext,
                                                     MVRefreshExecutor executor) throws Exception {
          Stopwatch watch = Stopwatch.createStarted();
@@ -123,7 +123,7 @@ index 664143e3817..4de50b21f58 100644
          final MVRefreshProcessor.ProcessExecPlan processExecPlan = mvRefreshProcessor.getProcessExecPlan(taskRunContext);
          if (processExecPlan.state() == Constants.TaskRunState.SKIPPED) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/MaterializedViewAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/MaterializedViewAnalyzer.java
-index dd77bef31be..3caa4d26566 100644
+index 0a8fa4d7..c25f116b 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/MaterializedViewAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/MaterializedViewAnalyzer.java
 @@ -26,6 +26,7 @@ import com.google.common.collect.Multimap;
@@ -134,7 +134,7 @@ index dd77bef31be..3caa4d26566 100644
  import com.starrocks.catalog.BaseTableInfo;
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.ColumnBuilder;
-@@ -475,6 +476,12 @@ public class MaterializedViewAnalyzer {
+@@ -467,6 +468,12 @@ public class MaterializedViewAnalyzer {
              Map<TableName, Table> tableNameTableMap =
                      AnalyzerUtils.collectAllConnectorTableAndViewWithViewDefinition(queryStatement);
              Set<BaseTableInfo> baseTableInfos = getBaseTableInfos(tableNameTableMap);
@@ -149,7 +149,7 @@ index dd77bef31be..3caa4d26566 100644
              // will be relaxed after test
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/MaterializedViewPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/MaterializedViewPolicyCheckTest.java
 new file mode 100644
-index 00000000000..0832dc3838a
+index 00000000..0832dc38
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/MaterializedViewPolicyCheckTest.java
 @@ -0,0 +1,134 @@
@@ -288,10 +288,10 @@ index 00000000000..0832dc3838a
 +    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index c537304de03..d32840d3da3 100644
+index 339c1523..2c4e0605 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -276,6 +276,9 @@ public enum ErrorCode {
+@@ -278,6 +278,9 @@ public enum ErrorCode {
      ERR_ACCESS_DENIED_FILES_FUNCTION(5211, new byte[] {'4', '2', '0', '0', '0'},
              "Access denied; FILES() reads and writes object storage without any table privilege, so it needs " +
                      "the OPERATE privilege on SYSTEM"),
