@@ -74,8 +74,9 @@ Run it against the official image too: the checks tagged with a patch number mus
 shows that each check detects what its patch fixes. Checks tagged `-` (controls) and `guard` (a
 behaviour a patch must not break) pass on both.
 
-Result on 2026-12-13 against `4.2.0-egret.1` (patches `0001` to `0012` rebased onto 4.2.0): 51/51 checks and
-10/10 audit checks passed. Against the official `starrocks/allin1-ubuntu:4.2.0`: 25/51, and every `0001` to `0009`
+Result on 2026-12-13 against `4.2.0-egret.1` (patches `0001` to `0012` rebased onto 4.2.0): 57/57 checks and
+10/10 audit checks passed, locally and in CI. Against the official `starrocks/allin1-ubuntu:4.2.0`, run with the
+51 checks before `0012`'s: 25/51, and every `0001` to `0009`
 check failed as on 4.1.7 (bob read clear phone numbers through `PREPARE` and the binary protocol, eve read
 `orders$files` bounds, bob read every row and column through the HTTP SQL API and Arrow Flight SQL, ...), plus
 the two `[tag]` checks that go through those paths; the audit checks fail there because the official image has no
