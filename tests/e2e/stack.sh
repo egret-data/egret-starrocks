@@ -142,7 +142,6 @@ CREATE EXTERNAL CATALOG ice PROPERTIES (
     "aws.s3.access_key" = "e2e", "aws.s3.secret_key" = "e2esecret", "aws.s3.region" = "us-east-1");
 CREATE DATABASE ice.sales;
 CREATE TABLE ice.sales.orders (id BIGINT, region STRING, email STRING);
-INSERT INTO ice.sales.orders VALUES (1, 'us', 'a@x.io'), (2, 'eu', 'b@x.io'), (3, 'us', 'c@x.io'), (4, 'eu', 'd@x.io');
 CREATE USER alice IDENTIFIED BY 'alicepw';
 CREATE USER bob IDENTIFIED BY 'bobpw';
 CREATE USER eve IDENTIFIED BY 'evepw';
@@ -150,6 +149,11 @@ CREATE USER svc IDENTIFIED BY 'svcpw';
 CREATE USER mallory IDENTIFIED BY 'mallorypw';
 CREATE USER tina IDENTIFIED BY 'tinapw';
 CREATE USER merle IDENTIFIED BY 'merlepw';
+CREATE USER seeder IDENTIFIED BY 'seederpw';
+EOF
+    # root's row filter on orders (policies.py) refuses the eu rows (patch 0014): seeder has no policy on it.
+    docker exec -i "$NAME-sr" mysql -h127.0.0.1 -P9030 -useeder -pseederpw <<'EOF'
+INSERT INTO ice.sales.orders VALUES (1, 'us', 'a@x.io'), (2, 'eu', 'b@x.io'), (3, 'us', 'c@x.io'), (4, 'eu', 'd@x.io');
 EOF
 }
 

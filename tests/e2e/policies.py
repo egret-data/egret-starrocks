@@ -11,10 +11,11 @@ tina:  SELECT on demo.* and ice.sales.* by resource policy; her masks, row filte
        service linked to a tag service: a TagEnricher in the service def, a tagPolicies block and the tags
        on /service/tags/download.
 svc:   IMPERSONATE on every user (the way egret's delegator queries as the user).
+seeder: INSERT on ice.sales.orders only: stack.sh fills it, as root's row filter refuses rows it hides.
 egret_audit: INSERT on the audit table only, the AuditLoader plugin's stream-load user.
-merle: SELECT on ice.sales.*, the mask and row filter bob has on orders, the same on ice.sales.m_tgt, and
-       the row filter only on ice.sales.m_rf, and INSERT, UPDATE and DELETE on m_tgt, m_rf and m_sink
-       (merge_checks.py). alice may write all three too.
+merle: SELECT on demo.* and ice.sales.*, the mask and row filter bob has on orders, the same on ice.sales.m_tgt
+       and demo.o_mask, the row filter only on ice.sales.m_rf, demo.o_pk and demo.o_dup, and INSERT, UPDATE and
+       DELETE on those and on ice.sales.m_sink and demo.o_sink (merge_checks.py). alice may write them too.
 mallory: bob's grant, mask and row filter on demo.customers, and she may create and fill tables, views and
        materialized views in demo: the write paths (CTAS, INSERT ... SELECT, views, materialized views) must
        not carry data past her policy.
@@ -115,6 +116,20 @@ policy("filter-m-tgt", 2, res("ice", "sales", "m_tgt"),
        rowFilterPolicyItems=[item(["merle"], rowFilterInfo={"filterExpr": "region = 'us'"})])
 policy("filter-m-rf", 2, res("ice", "sales", "m_rf"),
        rowFilterPolicyItems=[item(["merle"], rowFilterInfo={"filterExpr": "region = 'us'"})])
+# The same in default_catalog, on OLAP tables (merge_checks.py): demo.o_pk (primary key) and demo.o_dup (duplicate
+# key) under merle's row filter only, demo.o_mask (primary key) under a mask and the row filter, demo.o_sink with none.
+policy("grant-olap-write", 0, {"catalog": values("default_catalog"), "database": values("demo"),
+                               "table": {"values": ["o_pk", "o_dup", "o_mask", "o_sink"], "isExcludes": False,
+                                         "isRecursive": False}},
+       policyItems=[item(["merle", "alice"], accesses=[{"type": a, "isAllowed": True}
+                                                       for a in ("insert", "update", "delete")])])
+for olap_table in ("o_pk", "o_dup", "o_mask"):
+    policy(f"filter-{olap_table}", 2, res("default_catalog", "demo", olap_table),
+           rowFilterPolicyItems=[item(["merle"], rowFilterInfo={"filterExpr": "region = 'us'"})])
+policy("mask-email-o-mask", 1, res("default_catalog", "demo", "o_mask", "email"),
+       dataMaskPolicyItems=[item(["merle"], dataMaskInfo={"dataMaskType": "MASK_NULL"})])
+policy("seeder", 0, res("ice", "sales", "orders"),
+       policyItems=[item(["seeder"], accesses=[{"type": "insert", "isAllowed": True}])])
 policy("audit-loader", 0, res("default_catalog", "starrocks_audit_db__", "starrocks_audit_tbl__"),
        policyItems=[item(["egret_audit"], accesses=[{"type": "insert", "isAllowed": True}])])
 policy("impersonate", 0, {"user": values("*")},
