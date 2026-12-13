@@ -1,8 +1,7 @@
-From 99fba472900695909b52792f76cce56ecf0c0ca9 Mon Sep 17 00:00:00 2001
+From 55a7e458d653166d542c0d9bb8c96c957ddb105b Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:54:10 +0700
-Subject: [PATCH 5/7] Require a privilege on the catalog for SHOW CREATE
- CATALOG
+Subject: [PATCH] Require a privilege on the catalog for SHOW CREATE CATALOG
 
 SHOW CREATE CATALOG had no privilege check: any user who could log in read
 every external catalog's properties (endpoints, warehouse, and the first and
@@ -18,10 +17,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 2ff14c92c79..74aaedff377 100644
+index 07d617db..b010a03a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-@@ -183,6 +183,7 @@ import com.starrocks.sql.ast.ShowColumnStmt;
+@@ -191,6 +191,7 @@ import com.starrocks.sql.ast.ShowColumnStmt;
  import com.starrocks.sql.ast.ShowComputeNodeBlackListStmt;
  import com.starrocks.sql.ast.ShowComputeNodesStmt;
  import com.starrocks.sql.ast.ShowCreateDbStmt;
@@ -29,7 +28,7 @@ index 2ff14c92c79..74aaedff377 100644
  import com.starrocks.sql.ast.ShowCreateTableStmt;
  import com.starrocks.sql.ast.ShowDataDistributionStmt;
  import com.starrocks.sql.ast.ShowDataStmt;
-@@ -867,6 +868,25 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -1072,6 +1073,25 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
          return null;
      }
  
@@ -57,7 +56,7 @@ index 2ff14c92c79..74aaedff377 100644
          // `show catalogs` only show catalog that user has any privilege on, we will check it in
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 new file mode 100644
-index 00000000000..ff6a1946a79
+index 00000000..ff6a1946
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 @@ -0,0 +1,80 @@

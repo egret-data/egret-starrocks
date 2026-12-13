@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9bbaa710ec719cfd2f1dfc95e0d642c65ce7b97f Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Thu, 12 Nov 2026 19:46:28 +0700
 Subject: [PATCH] Check a Paimon base-table policy for its system tables
@@ -15,7 +15,7 @@ Paimon system tables are already authorised by name.
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index 8bea1fa0..d40b6d34 100644
+index ef72637e..dd8dfbda 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 @@ -17,6 +17,7 @@ package com.starrocks.authorization;
@@ -26,7 +26,7 @@ index 8bea1fa0..d40b6d34 100644
  import com.starrocks.catalog.Table;
  import com.starrocks.catalog.TableName;
  import com.starrocks.catalog.View;
-@@ -53,6 +54,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
+@@ -54,6 +55,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
  import com.starrocks.sql.optimizer.transformer.TransformerContext;
  import org.apache.logging.log4j.LogManager;
  import org.apache.logging.log4j.Logger;
@@ -34,7 +34,7 @@ index 8bea1fa0..d40b6d34 100644
  
  import java.util.HashMap;
  import java.util.HashSet;
-@@ -85,6 +87,11 @@ public class ColumnPrivilege {
+@@ -86,6 +88,11 @@ public class ColumnPrivilege {
                  continue;
              }
  
@@ -46,7 +46,7 @@ index 8bea1fa0..d40b6d34 100644
              if (table instanceof SystemTable && ((SystemTable) table).requireOperatePrivilege()) {
                  try {
                      Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-@@ -233,6 +240,33 @@ public class ColumnPrivilege {
+@@ -234,6 +241,33 @@ public class ColumnPrivilege {
          }
      }
  
@@ -258,3 +258,6 @@ index 00000000..4f15cdb3
 +                ColumnPrivilege.refusePaimonSystemTableUnderPolicy(ctx, systemTableName(), new FakePaimonSystemTable()));
 +    }
 +}
+-- 
+2.50.1 (Apple Git-155)
+

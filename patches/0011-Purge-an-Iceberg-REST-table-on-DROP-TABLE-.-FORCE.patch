@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e2dbef453c0f2c8cf8513d871fb5c928e2a5d8d1 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Fri, 27 Nov 2026 15:00:44 +0700
 Subject: [PATCH] Purge an Iceberg REST table on DROP TABLE ... FORCE
@@ -13,14 +13,14 @@ drop-with-purge enabled) now fails the statement with its message and keeps the
 table, instead of silently orphaning its files.
 ---
  .../iceberg/rest/IcebergRESTCatalog.java      |  8 ++-
- .../iceberg/IcebergRESTCatalogTest.java       | 54 ++++++++++++++++++-
- 2 files changed, 59 insertions(+), 3 deletions(-)
+ .../iceberg/IcebergRESTCatalogTest.java       | 52 +++++++++++++++++++
+ 2 files changed, 58 insertions(+), 2 deletions(-)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
-index df236d01..0c164768 100644
+index f0c9cc91..ec231e9a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
-@@ -382,9 +382,13 @@ public class IcebergRESTCatalog implements IcebergCatalog {
+@@ -392,9 +392,13 @@ public class IcebergRESTCatalog implements IcebergCatalog {
  
      @Override
      public boolean dropTable(ConnectContext context, String dbName, String tableName, boolean purge) {
@@ -37,10 +37,10 @@ index df236d01..0c164768 100644
              LOG.error("Failed to drop table using REST Catalog, for dbName {} tableName {}", dbName, tableName, re);
              throw new StarRocksConnectorException("Failed to drop table using REST Catalog", re);
 diff --git a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
-index 8ae92fde..298c3266 100644
+index 6d12f628..9985881b 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
-@@ -43,6 +43,7 @@ import mockit.Expectations;
+@@ -45,6 +45,7 @@ import mockit.Expectations;
  import mockit.Mock;
  import mockit.MockUp;
  import mockit.Mocked;
@@ -48,12 +48,10 @@ index 8ae92fde..298c3266 100644
  import org.apache.hadoop.conf.Configuration;
  import org.apache.iceberg.Schema;
  import org.apache.iceberg.catalog.Namespace;
-@@ -776,4 +777,55 @@ public class IcebergRESTCatalogTest {
-                 "Failed to load table metadata using REST Catalog",
-                 () -> icebergRESTCatalog.loadNamespaceMetadata(connectContext, Namespace.of("db")));
+@@ -798,4 +799,55 @@ public class IcebergRESTCatalogTest {
+             GlobalStateMgr.destroyCheckpoint();
+         }
      }
--}
-\ No newline at end of file
 +
 +    @Test
 +    public void testDropTableWithoutPurgeKeepsFiles(@Mocked RESTSessionCatalog restCatalog) {
@@ -105,4 +103,7 @@ index 8ae92fde..298c3266 100644
 +        ExceptionChecker.expectThrowsWithMsg(StarRocksConnectorException.class, "Failed to drop table using REST Catalog",
 +                () -> icebergRESTCatalog.dropTable(connectContext, "db", "tbl", true));
 +    }
-+}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

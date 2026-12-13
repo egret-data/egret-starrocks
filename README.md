@@ -18,17 +18,22 @@ until a StarRocks release contains it, any StarRocks with Iceberg catalogs is ex
 | `0001` | Iceberg metadata tables (`t$files`, `t$entries`, `t$manifests`, `t$partitions`, `t$snapshots`, ...) were read without any privilege check, exposing per-column bounds, partition values and row counts of `t` to any user, and the bounds of masked columns and filtered rows to masked/filtered users. Reading one now needs table-level SELECT on `t` and is refused (error 5210) when a row access or masking policy on `t` applies to the user. | Reported to the StarRocks security team on 2026-11-02; no upstream issue or fix yet. Published here 2026-11-02. |
 | `0002` | Ranger column masks and row filters were not applied to statements run through `PREPARE`/`EXECUTE` or the MySQL binary protocol (`COM_STMT_PREPARE`/`COM_STMT_EXECUTE`), which egret's StarRocks connector uses for parameterised queries. | Public: issue [#78176](https://github.com/StarRocks/starrocks/issues/78176), PR [#78368](https://github.com/StarRocks/starrocks/pull/78368) (cherry-picked unchanged, original author kept). |
 | `0003` | A row access or column masking policy rewrote an Iceberg table into a subquery that selected the hidden columns `_file` (the data file's object-store path) and `_pos` as ordinary ones, so `SELECT *` returned two extra columns only for users under a policy: a different result shape per user, broken `INSERT ... SELECT *`, and Iceberg views over `SELECT *` failing for those users. `*` now skips them under a policy as it does without one; a statement can still name them (an Iceberg DELETE reads them through the same rewrite). | No upstream issue or fix yet (found 2026-11-02; egret KI-337/KI-304). |
-| `0004` | The FE's HTTP SQL API (`/api/v1/catalogs/<c>/databases/<d>/sql`, port 8030) and Arrow Flight SQL ran user SQL without marking its relations for the policy rewrite, so a user under a mask and a row filter read every row and column in the clear through either. Both now apply the policies. | Same gap fixed on main by the open PR [#78049](https://github.com/StarRocks/starrocks/pull/78049) (issue [#78175](https://github.com/StarRocks/starrocks/issues/78175)); it does not apply to 4.1.7, so this is a backport of its approach (same helper name). |
+| `0004` | The FE's HTTP SQL API (`/api/v1/catalogs/<c>/databases/<d>/sql`, port 8030) and Arrow Flight SQL ran user SQL without marking its relations for the policy rewrite, so a user under a mask and a row filter read every row and column in the clear through either. Both now apply the policies. | Fixed upstream by PR [#78049](https://github.com/StarRocks/starrocks/pull/78049) (issue [#78175](https://github.com/StarRocks/starrocks/issues/78175)), merged on main 2026-11-12 and backported to `branch-4.2` ([#83025](https://github.com/StarRocks/starrocks/pull/83025)), `branch-4.1` and `branch-4.0` on 2026-11-13, after 4.2.0 was cut: 4.2.0 does not contain it. This patch is a backport of its approach (same helper name); drop it on the first release that has `markRelationsForRewrite`. |
 | `0005` | `SHOW CREATE CATALOG` had no privilege check: any user who could log in read every external catalog's properties (endpoints, warehouse, the first and last characters of its keys). It now needs a privilege on the catalog, as `SHOW CATALOGS` does to list it. | No upstream issue or fix yet. |
 | `0006` | `FILES()` had no privilege: any user read and wrote object storage through it with no table privilege, mask or row filter, and with `aws.s3.use_instance_profile` through the BE's own cloud identity. Every use (`SELECT ... FROM FILES`, `INSERT INTO FILES`, `DESC FILES`) now needs OPERATE on SYSTEM (error 5211). | Open upstream: [#79980](https://github.com/StarRocks/starrocks/issues/79980), [#80233](https://github.com/StarRocks/starrocks/issues/80233). |
 | `0007` | A materialized view's refresh reads its base tables without its user's masks and row filters and stores the result, so a user under both could create a materialized view over the table and read it all in the clear. Creating one over a table where such a policy applies to the creator is refused (error 5212), and a refresh stops once its user comes under one. Strict by design: the refusal does not look at which columns the view reads. | No upstream issue or fix yet. |
 | `0008` | `EXPLAIN COSTS` printed the optimizer's column statistics of every table a statement reads (minimum, maximum, null fraction, distinct count over all rows), so a user under a row filter read the range and cardinality of the rows it hides. It is now refused (error 5213) when a row access or column masking policy on such a table applies to the user; the other EXPLAIN levels print no column statistics and stay allowed. | No upstream issue or fix yet. |
 | `0009` | `BROKER LOAD`, `EXPORT`, `SELECT ... INTO OUTFILE` and `CREATE EXTERNAL TABLE ... ENGINE = file` accepted storage properties with no credentials of their own and then ran with the cluster's identity: an instance profile, the AWS default credential chain (which the S3 client uses whenever no keys are given), a web identity token, an Azure managed identity, a GCE service account, a keytab on the server, or the keys in be.conf. Any user, even one with no privilege, could write query results to any bucket that identity reaches. These statements now need OPERATE on SYSTEM (error 5214) unless every location is on an object store and the properties carry that store's own credentials and turn on no cluster-identity switch (the switches take precedence over keys). HDFS and local paths always need it. | No upstream issue or fix yet. |
 | `0010` | A Paimon system table (`orders$files`, `$snapshots`, `$partitions`, ...) is a separate table to Ranger, so the base table's row filter and column mask did not apply to it: a user under a row filter read every partition value, file path and per-column minimum/maximum, and the snapshot history, of the rows the filter hides (probe check C14-paimon, H7). It is now refused when a row access or column masking policy on the base table applies to the user; a user with no policy on it reads the system tables as before. | No upstream issue or fix yet. |
-| `0011` | Not a security fix. `DROP TABLE ... FORCE` on an Iceberg REST catalog ignored `FORCE`: StarRocks sent `DELETE .../tables/<t>` without `purgeRequested=true`, so the catalog server (Polaris, ...) removed only the catalog entry and every data, manifest and metadata file stayed in object storage. `FORCE` now sends `purgeRequested=true`. A plain `DROP TABLE` is unchanged. A server that refuses the purge (Polaris without `polaris.config.drop-with-purge.enabled`) fails the statement with its message and keeps the table. Reproduced on 4.1.7 with Polaris 1.5.0 (tcpdump of the REST calls, object counts in storage before and after). | No upstream issue or fix yet; `main` still ignores the argument (checked 2026-09-08). |
-| `0012` | Not a security fix. On a PostgreSQL JDBC catalog, a filter on a column whose name is not all lower case failed with `zero-length delimited identifier`: StarRocks stores such a column under its quoted name (`` `"TradingDate"` ``) and quoted it a second time in the pushed-down `WHERE` (`""TradingDate""`), while the select list kept it as is. The filter now quotes a column name only when it is not already quoted, as the select list does. Column names are unchanged, so queries on existing catalogs keep working. | No upstream issue or fix yet; `main` has the same code (checked 2026-12-04). |
+| `0011` | Not a security fix. `DROP TABLE ... FORCE` on an Iceberg REST catalog ignored `FORCE`: StarRocks sent `DELETE .../tables/<t>` without `purgeRequested=true`, so the catalog server (Polaris, ...) removed only the catalog entry and every data, manifest and metadata file stayed in object storage. `FORCE` now sends `purgeRequested=true`. A plain `DROP TABLE` is unchanged. A server that refuses the purge (Polaris without `polaris.config.drop-with-purge.enabled`) fails the statement with its message and keeps the table. Reproduced on 4.1.7 with Polaris 1.5.0 (tcpdump of the REST calls, object counts in storage before and after). | No upstream issue or fix yet; 4.2.0 and `main` still ignore the argument (checked 2026-12-13). |
+| `0012` | Not a security fix. On a PostgreSQL JDBC catalog, a filter on a column whose name is not all lower case failed with `zero-length delimited identifier`: StarRocks stores such a column under its quoted name (`` `"TradingDate"` ``) and quoted it a second time in the pushed-down `WHERE` (`""TradingDate""`), while the select list kept it as is. The filter now quotes a column name only when it is not already quoted, as the select list does. Column names are unchanged, so queries on existing catalogs keep working. | No upstream issue or fix yet; `main` has the same code (checked 2026-12-04), and so does 4.2.0. |
+| `0013` | `MERGE INTO` (new in 4.2.0), `UPDATE` and `DELETE` were analyzed without the user's masks and row filters: the policy marking ran before the analyzer built their query, so it reached none of their relations. A user under a mask and a row filter copied every row of a table in the clear into a table they may read (`MERGE INTO t USING orders ... INSERT *`, `UPDATE t ... FROM orders`), tested hidden values through `WHEN`/`ON`/`WHERE` conditions, copied a masked column into another (`UPDATE SET region = email`), and changed or removed rows the filter hides. The relations these statements read from are now rewritten as a query's are, and the target follows Trino's rules (error 5215 when refused): a column mask on the target refuses `MERGE INTO`, `UPDATE` and `DELETE`, since a mask cannot be applied to a write without writing the masked values back or matching on them; a row filter refuses `MERGE INTO` and `UPDATE`; a `DELETE` under a row filter only runs and removes only the rows the user may see (a duplicate, aggregate or unique key table deletes by condition without reading rows, so it is refused there, and an Iceberg `DELETE` under a filter is never turned into a metadata delete of whole files). Statements the FE runs itself (statistics, history) are not marked and not checked. `INSERT` is `0014`. Measured on 4.2.0 with Iceberg v2 tables (`tests/e2e/merge_checks.py`). | No upstream issue or fix yet. |
+| `0014` | An `INSERT` into a table under a policy for its user wrote any row: one the user's row filter hides, or one into a table whose columns are masked for them. As in Trino, a column mask on the target now refuses the `INSERT` (error 5215), and under a row filter every row is checked as it will be stored (defaults filled in, cast to the column types): the statement fails on the first row the filter does not keep, `NULL` included, and writes nothing. An `INSERT` that can change a row already in the table is refused under a row filter: `INSERT OVERWRITE`, and an `INSERT` into a primary, unique or aggregate key table, which replaces or merges into the row with the same key. Only duplicate key, Iceberg and Hive tables are checked row by row. Measured on 4.2.0 in `default_catalog` and on Iceberg (`tests/e2e/merge_checks.py`). | No upstream issue or fix yet. |
 
-Drop a patch when the upstream release in `UPSTREAM` contains it.
+Drop a patch when the upstream release in `UPSTREAM` contains it. Checked against 4.2.0 on 2026-12-13: it contains
+none of `0001` to `0012`, so all twelve were rebased onto it; `0013` and `0014` are new with 4.2.0. 4.2.0 adds Iceberg metadata tables (`entries`,
+`all_data_files`, `all_delete_files`, `all_manifests`, `all_entries`, `properties`); they are `MetadataTable`s, so
+`0001` covers them.
 
 ## Images
 
@@ -45,17 +50,17 @@ patches an image carries.
 
 Published images are built only by CI (`.github/workflows/build.yml`): every push builds and runs the
 e2e, and a tag `<UPSTREAM_TAG>-egret.<EGRET_PATCH_LEVEL>` also pushes both images to GHCR. CI builds with
-JDK 17, as the official images, and with the thrift compiler version of the tag's `thirdparty/vars.sh`
-(0.24.0 for 4.1.7); Ubuntu's `thrift-compiler` package is too old.
+JDK 21, as the official 4.2.0 jars (`Build-Jdk: 21.0.11`, Java 17 bytecode), and with the thrift compiler version
+of the tag's `thirdparty/vars.sh` (0.24.0 for 4.2.0); Ubuntu's `thrift-compiler` package is too old.
 
-A local build is for development only. It needs git, JDK 17, Maven 3.9, `thrift` (same version as
+A local build is for development only. It needs git, JDK 21, Maven 3.9, `thrift` (same version as
 CI) and `protoc` on `PATH`, Python 3, Docker.
 
 ```bash
 scripts/apply.sh          # fetch the tag in UPSTREAM into work/starrocks, verify its commit, apply patches/
 scripts/build-fe.sh       # build fe-spi + fe-core, copy the jars to out/
 scripts/build-images.sh   # build both images (REGISTRY=... to change the registry)
-tests/e2e/run.sh ghcr.io/egret-data/egret-starrocks-allin1:4.1.7-egret.1
+tests/e2e/run.sh ghcr.io/egret-data/egret-starrocks-allin1:4.2.0-egret.1
 ```
 
 ## Security e2e
@@ -65,11 +70,29 @@ tests/e2e/run.sh ghcr.io/egret-data/egret-starrocks-allin1:4.1.7-egret.1
 serves the policies in `tests/e2e/policies.py`. `tests/e2e/checks.py` then reads through every path
 (text protocol, SQL `PREPARE`, binary protocol, `EXECUTE AS` + binary protocol, Iceberg tables with
 `plan_mode = distributed`, metadata tables) as users with no policy, with a mask and a row filter,
-and with plain grants, and fails on any result the policies do not allow.
+and with plain grants, and fails on any result the policies do not allow. `tests/e2e/merge_checks.py` does the
+same for `MERGE INTO`, `UPDATE`, `DELETE` and `INSERT`, on Iceberg v2 tables and on OLAP tables in
+`default_catalog`: what they read from a table under a policy, and what they may do to a target under one.
 
 Run it against the official image too: the checks tagged with a patch number must fail there, which
 shows that each check detects what its patch fixes. Checks tagged `-` (controls) and `guard` (a
 behaviour a patch must not break) pass on both.
+
+Result on 2026-12-13 against `4.2.0-egret.1` (patches `0001` to `0012` rebased onto 4.2.0): 57/57 checks and
+10/10 audit checks passed, locally and in CI. Against the official `starrocks/allin1-ubuntu:4.2.0`, run with the
+51 checks before `0012`'s: 25/51, and every `0001` to `0009`
+check failed as on 4.1.7 (bob read clear phone numbers through `PREPARE` and the binary protocol, eve read
+`orders$files` bounds, bob read every row and column through the HTTP SQL API and Arrow Flight SQL, ...), plus
+the two `[tag]` checks that go through those paths; the audit checks fail there because the official image has no
+AuditLoader.
+
+With `0013` and `0014` on the same day: 57/57 checks, 54/54 `MERGE INTO`/`UPDATE`/`DELETE`/`INSERT` checks and
+10/10 audit checks against `4.2.0-egret.1`. The official 4.2.0 image passes 12/54 of these, the controls and guards:
+every `0013` and `0014` check fails there (merle copied `orders` in the clear into a table through `MERGE INTO ...
+INSERT *`, tested hidden values through `WHEN`, `ON` and `WHERE`, copied a masked column into another, updated or
+deleted rows the row filter hides, upserted over one in a primary key table, and inserted rows the filter hides).
+The stack seeds `orders` as `seeder`, a user with no policy on it: root's row filter there refuses the rows it
+hides since `0014`.
 
 Result on 2026-11-03 against `4.1.7-egret.3` (patches `0001` to `0007`) with the checks for `0008` and
 `0009` added: 45/51 passed, and the 6 failures were exactly those checks (bob, under a row filter, read
@@ -97,8 +120,9 @@ exemption for metadata collect jobs removed (a mutation build), the `guard` chec
 Iceberg query with `plan_mode = distributed` was refused, because the collect job runs as root and the
 orders row filter also applies to root.
 
-The local build used JDK 21 with `--release 17`; the official jars are built with JDK 17 and contain
-681 more synthetic `$N` switch-map classes (no other class differs in name). CI builds with JDK 17.
+On 4.1.7 the local build used JDK 21 with `--release 17` while the official jars were built with JDK 17 and
+contained 681 more synthetic `$N` switch-map classes (no other class differed in name). From 4.2.0 the official
+images run and build the FE with JDK 21, and so does CI.
 
 ## Probe: unmeasured paths
 

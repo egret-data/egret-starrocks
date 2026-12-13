@@ -1,7 +1,7 @@
-From 10ddb9447106e4828424b980be1f9ebf26e7e04b Mon Sep 17 00:00:00 2001
+From 79bdf937ef75fa29af8209ffa09a6721f3d50da0 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 15:21:53 +0700
-Subject: [PATCH 1/2] Check privileges on the base table of a metadata table
+Subject: [PATCH] Check privileges on the base table of a metadata table
 
 ColumnPrivilege.check skipped every MetadataTable, so a user refused SELECT
 on an Iceberg table could read t$files, t$entries, t$manifests, t$partitions
@@ -27,12 +27,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
 
 diff --git a/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
-index c21e6a22818..330d009f2bc 100644
+index 8ff77673..d32eed86 100644
 --- a/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
-@@ -24,6 +24,12 @@ Currently, StarRocks supports the following Iceberg metadata tables:
- | `files`                | Shows details about the data files and delete files in the current snapshot of the table. |
+@@ -30,6 +30,12 @@ Currently, StarRocks supports the following Iceberg metadata tables:
  | `refs`                 | Shows details about the Iceberg references, including branches and tags. |
+ | `properties`           | Shows the table properties as key-value pairs.               |
  
 +:::note
 +
@@ -44,12 +44,12 @@ index c21e6a22818..330d009f2bc 100644
  
  From v4.1 onwards, for Iceberg v3 tables (format-version = 3), StarRocks supports querying the following Row Lineage metadata columns:
 diff --git a/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
-index 6586c4fe783..abb19187a58 100644
+index 3b998822..44a6d1c1 100644
 --- a/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
-@@ -24,6 +24,12 @@ description: "StarRocks v3.4.1 以降で Iceberg テーブルのメタデータ
- | `files`                | テーブルの現在のスナップショット内のデータファイルと削除ファイルの詳細を表示します。 |
+@@ -30,6 +30,12 @@ description: "StarRocks v3.4.1 以降で Iceberg テーブルのメタデータ
  | `refs`                 | Iceberg の参照に関する詳細を表示し、ブランチやタグを含みます。 |
+ | `properties`           | テーブルプロパティをキーと値のペアで表示します。             |
  
 +:::note
 +
@@ -61,12 +61,12 @@ index 6586c4fe783..abb19187a58 100644
  
  バージョン v4.1 以降、Iceberg v3 テーブル（format-version = 3）の場合、StarRocks は以下の Row Lineage メタデータ列のクエリをサポートしています：
 diff --git a/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
-index d827941ac91..fbc627b897d 100644
+index ace5b826..ae16ac02 100644
 --- a/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
-@@ -24,6 +24,12 @@ description: "Iceberg 元数据表提供 Iceberg 表的变更历史、快照和
- | `files`                | 显示当前快照中数据文件（Data File）和删除文件（Delete File）的详细信息。 |
+@@ -30,6 +30,12 @@ description: "Iceberg 元数据表提供 Iceberg 表的变更历史、快照和
  | `refs`                 | 显示关于 Iceberg 引用（Reference）的详细信息，包括分支和标签。 |
+ | `properties`           | 显示表属性的键值对。                                         |
  
 +:::note
 +
@@ -78,7 +78,7 @@ index d827941ac91..fbc627b897d 100644
  
  从 v4.1 开始，对于 Iceberg v3 表（format-version = 3），StarRocks 支持查询以下行血缘（Row Lineage）相关的元数据列：
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index 1fc1debc78d..0d72c522ba2 100644
+index e732bd7d..1d2a7c5f 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 @@ -21,8 +21,11 @@ import com.starrocks.catalog.Table;
@@ -93,7 +93,7 @@ index 1fc1debc78d..0d72c522ba2 100644
  import com.starrocks.sql.analyzer.Analyzer;
  import com.starrocks.sql.analyzer.Authorizer;
  import com.starrocks.sql.ast.AstTraverser;
-@@ -32,6 +35,7 @@ import com.starrocks.sql.ast.QueryStatement;
+@@ -33,6 +36,7 @@ import com.starrocks.sql.ast.QueryStatement;
  import com.starrocks.sql.ast.TableRelation;
  import com.starrocks.sql.ast.UpdateStmt;
  import com.starrocks.sql.ast.ViewRelation;
@@ -101,7 +101,7 @@ index 1fc1debc78d..0d72c522ba2 100644
  import com.starrocks.sql.optimizer.OptExpression;
  import com.starrocks.sql.optimizer.OptExpressionVisitor;
  import com.starrocks.sql.optimizer.Optimizer;
-@@ -72,7 +76,12 @@ public class ColumnPrivilege {
+@@ -73,7 +77,12 @@ public class ColumnPrivilege {
              TableName tableName = entry.getKey();
              Table table = entry.getValue();
  
@@ -115,7 +115,7 @@ index 1fc1debc78d..0d72c522ba2 100644
                  continue;
              }
  
-@@ -128,6 +137,7 @@ public class ColumnPrivilege {
+@@ -129,6 +138,7 @@ public class ColumnPrivilege {
              TableName tableName = entry.getKey();
              Table table = entry.getValue();
  
@@ -123,7 +123,7 @@ index 1fc1debc78d..0d72c522ba2 100644
              if (excludeTables.contains(tableName) || table instanceof MetadataTable) {
                  continue;
              }
-@@ -186,6 +196,60 @@ public class ColumnPrivilege {
+@@ -187,6 +197,60 @@ public class ColumnPrivilege {
          }
      }
  
@@ -186,7 +186,7 @@ index 1fc1debc78d..0d72c522ba2 100644
       * For a security view, the user must have SELECT privilege on the view itself AND
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
 new file mode 100644
-index 00000000000..54320520218
+index 00000000..54320520
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
 @@ -0,0 +1,215 @@
@@ -406,10 +406,10 @@ index 00000000000..54320520218
 +    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 3db98d1878c..d35759ef4a0 100644
+index 35db520b..77e8525e 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -270,6 +270,9 @@ public enum ErrorCode {
+@@ -272,6 +272,9 @@ public enum ErrorCode {
              "Access denied; User %s matches more than one LDAP user when ignoring case. " +
                      "The conflicting user names are in the FE log; an administrator must remove all " +
                      "but one of them, or set authentication_ldap_case_insensitive = false"),

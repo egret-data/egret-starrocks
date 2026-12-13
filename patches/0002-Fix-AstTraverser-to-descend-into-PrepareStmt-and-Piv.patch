@@ -1,7 +1,7 @@
-From eabad0509f48434ae73571a139c02ebaaf6c21a9 Mon Sep 17 00:00:00 2001
+From b603313c479b7097b8c20bb6247e15daa31b5615 Mon Sep 17 00:00:00 2001
 From: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.com>
 Date: Fri, 28 Aug 2026 22:23:29 -0400
-Subject: [PATCH 2/2] Fix AstTraverser to descend into PrepareStmt and
+Subject: [PATCH] Fix AstTraverser to descend into PrepareStmt and
  PivotRelation for security policies (#78176)
 
 Signed-off-by: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.com>
@@ -11,7 +11,7 @@ Signed-off-by: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.
  2 files changed, 56 insertions(+)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
-index 20a038539d4..9f71a278872 100644
+index 907e161e..c09a9edf 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
 @@ -28,6 +28,14 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
@@ -29,7 +29,7 @@ index 20a038539d4..9f71a278872 100644
      // ------------------------------------------- DML Statement -------------------------------------------------------
  
      @Override
-@@ -191,6 +199,14 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
+@@ -200,6 +208,14 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
          return visit(node.getQueryStatement(), context);
      }
  
@@ -45,12 +45,12 @@ index 20a038539d4..9f71a278872 100644
  
      @Override
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
-index c14f9094426..401e0f040d6 100644
+index e0e566be..fb3b00c2 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
-@@ -902,4 +902,44 @@ public class RangerInterfaceTest {
-         Assertions.assertFalse(scanColumns.containsKey(null),
-                 "scanColumns must NOT contain a null key (silent drop guard). Got: " + scanColumns);
+@@ -1074,4 +1074,44 @@ public class RangerInterfaceTest {
+         Assertions.assertThrows(IllegalArgumentException.class,
+                 () -> RangerHiveResource.builder().setCatalog("egdp_prod"));
      }
 +
 +    @Test

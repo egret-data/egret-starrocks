@@ -21,7 +21,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - uses: actions/cache@v4
         with:
@@ -30,7 +30,7 @@ jobs:
           restore-keys: m2-
 
       # The thrift compiler must match the libthrift the FE builds against (fe/pom.xml thrift.version,
-      # 0.24.0 on 4.1.7): Ubuntu's thrift-compiler 0.19 generates code that does not compile against it.
+      # 0.24.0 on 4.2.0): Ubuntu's thrift-compiler 0.19 generates code that does not compile against it.
       # Version and checksum are the ones in the tag's thirdparty/vars.sh.
       - name: Cache thrift compiler
         id: thrift-cache

@@ -1,0 +1,937 @@
+From bd1087107374e656161a6e24f11fd50820ecd5c9 Mon Sep 17 00:00:00 2001
+From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
+Date: Sun, 13 Dec 2026 19:48:13 +0700
+Subject: [PATCH] Apply the security policies to UPDATE, DELETE and MERGE INTO
+ as Trino does
+
+MERGE INTO (new in 4.2.0), UPDATE and DELETE were analyzed without the
+user's column masks and row filters. The policy marking ran before
+analysis, but these statements have no query until their analyzer builds
+one, so it reached none of their relations. A user under a mask and a row
+filter could copy a table's rows in the clear into a table they may read,
+test hidden values through WHEN, ON and WHERE conditions, copy a masked
+column into another, and change or remove rows the filter hides.
+
+The marking now visits what these statements read from (MERGE's source,
+ON and WHEN conditions and values, UPDATE ... FROM, DELETE ... USING, the
+CTEs and subqueries), which the analyzers reuse in the query they build,
+and marks the statement itself for its target. The target follows
+Trino's StatementAnalyzer:
+
+- a column mask on the target refuses MERGE INTO, UPDATE and DELETE: a
+  mask cannot be applied to the rows they read without writing the
+  masked values back or matching on them;
+- a row access policy on the target refuses MERGE INTO and UPDATE;
+- a DELETE under a row access policy removes only the rows the user
+  may see: DeleteAnalyzer applies the policy to the target rows it reads.
+  A DELETE that hands its conditions to the storage (a duplicate,
+  aggregate or unique key table) reads no rows and is refused, and an
+  Iceberg DELETE under the policy is never planned as a metadata delete,
+  which drops whole files from the DELETE's own predicate.
+
+Refusals report error 5215. Statements the FE runs on its own are not
+marked, so they are neither rewritten nor checked, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../authorization/DmlTargetPolicyCheck.java   | 102 +++++++
+ .../SecurityPolicyRewriteRule.java            |  85 +++++-
+ .../com/starrocks/qe/ConnectProcessor.java    |  19 +-
+ .../scheduler/SqlTaskRunProcessor.java        |  11 +-
+ .../java/com/starrocks/sql/DeletePlanner.java |   7 +-
+ .../sql/analyzer/AuthorizerStmtVisitor.java   |   2 +
+ .../sql/analyzer/DeleteAnalyzer.java          |   8 +-
+ .../com/starrocks/sql/ast/DeleteStmt.java     |  14 +-
+ .../com/starrocks/sql/ast/MergeIntoStmt.java  |  14 +-
+ .../starrocks/sql/ast/PolicyMarkedDml.java    |  26 ++
+ .../com/starrocks/sql/ast/UpdateStmt.java     |  14 +-
+ .../DmlTargetPolicyCheckTest.java             | 274 ++++++++++++++++++
+ .../IcebergDeleteUnderRowFilterPlanTest.java  |  91 ++++++
+ .../java/com/starrocks/common/ErrorCode.java  |   2 +
+ 14 files changed, 633 insertions(+), 36 deletions(-)
+ create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
+ create mode 100644 fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
+ create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
+ create mode 100644 fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
+new file mode 100644
+index 00000000..94d35c4b
+--- /dev/null
++++ b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
+@@ -0,0 +1,102 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.authorization;
++
++import com.starrocks.catalog.Column;
++import com.starrocks.catalog.Table;
++import com.starrocks.catalog.TableName;
++import com.starrocks.common.ErrorCode;
++import com.starrocks.common.ErrorReportException;
++import com.starrocks.qe.ConnectContext;
++import com.starrocks.server.GlobalStateMgr;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.DeleteStmt;
++import com.starrocks.sql.ast.DmlStmt;
++import com.starrocks.sql.ast.MergeIntoStmt;
++import com.starrocks.sql.ast.PolicyMarkedDml;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.TableRef;
++import com.starrocks.sql.ast.UpdateStmt;
++import com.starrocks.sql.ast.expression.Expr;
++
++import java.util.List;
++import java.util.Map;
++
++/**
++ * The security policies of an UPDATE, DELETE or MERGE INTO target, for a statement from a client, as Trino applies
++ * them (StatementAnalyzer):
++ * <ul>
++ *   <li>a column mask on the target refuses all three: the statement reads the target's rows to write them back
++ *   or to match them, and a mask cannot be applied to that read without writing the masked values back or
++ *   matching on them;</li>
++ *   <li>a row access policy on the target refuses UPDATE and MERGE INTO;</li>
++ *   <li>a DELETE under a row access policy removes only the rows its user may see: DeleteAnalyzer applies the
++ *   policy to the rows it reads. A DELETE that reads no rows, but hands its conditions to the storage (a
++ *   duplicate, aggregate or unique key table), cannot have the policy applied and is refused.</li>
++ * </ul>
++ * The relations these statements read from (MERGE's source, UPDATE ... FROM, DELETE ... USING, subqueries) are
++ * rewritten as a query's are (SecurityPolicyRewriteRule#markRelationsForRewrite). Statements the FE runs on its own
++ * are not marked, and are not checked, as their queries are not rewritten.
++ */
++public final class DmlTargetPolicyCheck {
++    private DmlTargetPolicyCheck() {
++    }
++
++    public static void check(StatementBase statement, ConnectContext context) {
++        if (!(statement instanceof PolicyMarkedDml marked) || !marked.isTargetUnderPolicy()) {
++            return;
++        }
++        if (context == null || context.getCurrentUserIdentity() == null) {
++            return;
++        }
++        TableRef target = ((DmlStmt) statement).getTableRef();
++        if (target == null) {
++            return;
++        }
++        TableName table = new TableName(
++                target.getCatalogName() == null ? context.getCurrentCatalog() : target.getCatalogName(),
++                target.getDbName() == null ? context.getDatabase() : target.getDbName(),
++                target.getTableName());
++
++        String action = statement instanceof MergeIntoStmt ? "MERGE INTO"
++                : statement instanceof UpdateStmt ? "UPDATE" : "DELETE";
++        if (hasColumnMask(context, table)) {
++            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_DML_UNDER_POLICY, action, table.toString(),
++                    "column masking");
++        }
++        if (Authorizer.getRowAccessPolicy(context, table) == null) {
++            return;
++        }
++        if (statement instanceof DeleteStmt delete && delete.getQueryStatement() != null) {
++            // DeleteAnalyzer applied the row access policy to the rows it deletes.
++            return;
++        }
++        throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_DML_UNDER_POLICY, action, table.toString(),
++                "row access");
++    }
++
++    private static boolean hasColumnMask(ConnectContext context, TableName name) {
++        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr()
++                .getTable(context, name.getCatalog(), name.getDb(), name.getTbl());
++        if (table == null) {
++            return false;
++        }
++        // The columns SecurityPolicyRewriteRule would mask.
++        List<Column> columns = table.getBaseSchema().stream()
++                .filter(c -> !c.getType().isUnknown()).filter(Column::isVisible).toList();
++        Map<String, Expr> masking = Authorizer.getColumnMaskingPolicy(context, name, columns);
++        return masking != null && !masking.isEmpty();
++    }
++}
+diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+index 572f5635..da65431d 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
++++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+@@ -20,6 +20,12 @@ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.sql.analyzer.AnalyzerUtils;
+ import com.starrocks.sql.analyzer.Authorizer;
+ import com.starrocks.sql.ast.AstTraverser;
++import com.starrocks.sql.ast.DeleteStmt;
++import com.starrocks.sql.ast.MergeIntoStmt;
++import com.starrocks.sql.ast.MergeWhenClause;
++import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
++import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
++import com.starrocks.sql.ast.ParseNode;
+ import com.starrocks.sql.ast.QueryStatement;
+ import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.SelectList;
+@@ -27,6 +33,7 @@ import com.starrocks.sql.ast.SelectListItem;
+ import com.starrocks.sql.ast.SelectRelation;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.ast.TableRelation;
++import com.starrocks.sql.ast.UpdateStmt;
+ import com.starrocks.sql.ast.ViewRelation;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.ast.expression.SlotRef;
+@@ -47,13 +54,79 @@ public class SecurityPolicyRewriteRule {
+      * that is not marked is read without any mask or row filter.
+      */
+     public static void markRelationsForRewrite(StatementBase statement) {
+-        new AstTraverser<Void, Void>() {
+-            @Override
+-            public Void visitRelation(Relation relation, Void context) {
+-                relation.setNeedRewrittenByPolicy(true);
+-                return null;
++        new PolicyRelationMarker().visit(statement);
++    }
++
++    /**
++     * Marks every relation it reaches. An UPDATE, DELETE or MERGE INTO has no QueryStatement before analysis (the
++     * analyzer builds it), so the default traversal reaches none of its relations: visit what the user wrote,
++     * which the analyzers reuse as is in the query they build, and mark the statement itself for its target
++     * (DmlTargetPolicyCheck, DeleteAnalyzer).
++     */
++    private static class PolicyRelationMarker extends AstTraverser<Void, Void> {
++        @Override
++        public Void visitRelation(Relation relation, Void context) {
++            relation.setNeedRewrittenByPolicy(true);
++            return null;
++        }
++
++        @Override
++        public Void visitUpdateStatement(UpdateStmt statement, Void context) {
++            statement.setTargetUnderPolicy(true);
++            if (statement.getQueryStatement() == null) {
++                visitAll(statement.getCommonTableExpressions());
++                visitAll(statement.getFromRelations());
++                visitIfPresent(statement.getWherePredicate());
++                if (statement.getAssignments() != null) {
++                    statement.getAssignments().forEach(a -> visitIfPresent(a.getExpr()));
++                }
++            }
++            return super.visitUpdateStatement(statement, context);
++        }
++
++        @Override
++        public Void visitDeleteStatement(DeleteStmt statement, Void context) {
++            statement.setTargetUnderPolicy(true);
++            if (statement.getQueryStatement() == null) {
++                visitAll(statement.getCommonTableExpressions());
++                visitAll(statement.getUsingRelations());
++                visitIfPresent(statement.getWherePredicate());
+             }
+-        }.visit(statement);
++            return super.visitDeleteStatement(statement, context);
++        }
++
++        @Override
++        public Void visitMergeIntoStatement(MergeIntoStmt statement, Void context) {
++            statement.setTargetUnderPolicy(true);
++            if (statement.getQueryStatement() == null) {
++                visitIfPresent(statement.getSourceRelation());
++                visitIfPresent(statement.getMergeCondition());
++                if (statement.getWhenClauses() != null) {
++                    for (MergeWhenClause clause : statement.getWhenClauses()) {
++                        visitIfPresent(clause.getOptionalCondition());
++                        if (clause instanceof MergeWhenMatchedUpdateClause update && update.getAssignments() != null) {
++                            update.getAssignments().forEach(a -> visitIfPresent(a.getExpr()));
++                        } else if (clause instanceof MergeWhenNotMatchedInsertClause insert
++                                && insert.getValues() != null) {
++                            insert.getValues().forEach(this::visitIfPresent);
++                        }
++                    }
++                }
++            }
++            return super.visitMergeIntoStatement(statement, context);
++        }
++
++        private void visitIfPresent(ParseNode node) {
++            if (node != null) {
++                visit(node);
++            }
++        }
++
++        private void visitAll(List<? extends ParseNode> nodes) {
++            if (nodes != null) {
++                nodes.forEach(this::visit);
++            }
++        }
+     }
+ 
+     public static QueryStatement buildView(ConnectContext context, Relation relation, TableName tableName) {
+diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
+index a47e078e..c2cf552b 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
+@@ -40,6 +40,7 @@ import com.starrocks.authentication.AuthenticationException;
+ import com.starrocks.authentication.AuthenticationProvider;
+ import com.starrocks.authentication.UserIdentityUtils;
+ import com.starrocks.authentication.UserProperty;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.Database;
+ import com.starrocks.catalog.Table;
+@@ -81,13 +82,11 @@ import com.starrocks.service.FrontendOptions;
+ import com.starrocks.sql.analyzer.AnalyzerUtils;
+ import com.starrocks.sql.analyzer.AstToSQLBuilder;
+ import com.starrocks.sql.analyzer.SemanticException;
+-import com.starrocks.sql.ast.AstTraverser;
+ import com.starrocks.sql.ast.DmlStmt;
+ import com.starrocks.sql.ast.ExecuteStmt;
+ import com.starrocks.sql.ast.OriginStatement;
+ import com.starrocks.sql.ast.PrepareStmt;
+ import com.starrocks.sql.ast.QueryStatement;
+-import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.SetStmt;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.ast.expression.Expr;
+@@ -653,13 +652,7 @@ public class ConnectProcessor {
+             ctx.setExecutor(executor);
+ 
+             //Build View SQL without Policy Rewrite
+-            new AstTraverser<Void, Void>() {
+-                @Override
+-                public Void visitRelation(Relation relation, Void context) {
+-                    relation.setNeedRewrittenByPolicy(true);
+-                    return null;
+-                }
+-            }.visit(parsedStmt);
++            SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
+ 
+             if (ctx.getQueryDetail() == null) {
+                 executor.addRunningQueryDetail(parsedStmt);
+@@ -1446,13 +1439,7 @@ public class ConnectProcessor {
+             ctx.setMultiStmt(stmts.size() > 1);
+             StatementBase statement = stmts.get(idx);
+             //Build View SQL without Policy Rewrite
+-            new AstTraverser<Void, Void>() {
+-                @Override
+-                public Void visitRelation(Relation relation, Void context) {
+-                    relation.setNeedRewrittenByPolicy(true);
+-                    return null;
+-                }
+-            }.visit(statement);
++            SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
+             statement.setOrigStmt(new OriginStatement(request.getSql(), idx));
+ 
+             executor = doProxyExecute(result, request, statement, requestFE);
+diff --git a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
+index f90ba369..04cb4436 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
+@@ -14,12 +14,11 @@
+ 
+ package com.starrocks.scheduler;
+ 
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.common.profile.Tracers;
+ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.qe.StmtExecutor;
+-import com.starrocks.sql.ast.AstTraverser;
+ import com.starrocks.sql.ast.OriginStatement;
+-import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.parser.SqlParser;
+ import org.apache.logging.log4j.LogManager;
+@@ -50,13 +49,7 @@ public class SqlTaskRunProcessor extends BaseTaskRunProcessor {
+             StatementBase sqlStmt = SqlParser.parse(context.getDefinition(), ctx.getSessionVariable()).get(0);
+             sqlStmt.setOrigStmt(new OriginStatement(context.getDefinition(), 0));
+             //Build View SQL without Policy Rewrite
+-            new AstTraverser<Void, Void>() {
+-                @Override
+-                public Void visitRelation(Relation relation, Void context) {
+-                    relation.setNeedRewrittenByPolicy(true);
+-                    return null;
+-                }
+-            }.visit(sqlStmt);
++            SecurityPolicyRewriteRule.markRelationsForRewrite(sqlStmt);
+ 
+             executor = StmtExecutor.newInternalExecutor(ctx, sqlStmt);
+             ctx.setExecutor(executor);
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
+index 2a9502c1..08ceeea0 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
+@@ -44,7 +44,9 @@ import com.starrocks.server.GlobalStateMgr;
+ import com.starrocks.sql.analyzer.SemanticException;
+ import com.starrocks.sql.ast.DeleteStmt;
+ import com.starrocks.sql.ast.QueryRelation;
++import com.starrocks.sql.ast.SelectRelation;
+ import com.starrocks.sql.ast.TableRef;
++import com.starrocks.sql.ast.TableRelation;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.optimizer.OptExpression;
+ import com.starrocks.sql.optimizer.Optimizer;
+@@ -102,8 +104,11 @@ public class DeletePlanner {
+             // Extract predicate from logical plan. A metadata delete commits to the main branch. The first filter is
+             // the predicate on the target only when the target is the only relation: with USING or WITH it can be a
+             // join condition or a filter inside a CTE.
++            // Nor is it when a row access policy narrowed the rows the target is read with: the target is then the
++            // policy's subquery (SecurityPolicyRewriteRule), whose filter a metadata delete would drop.
+             boolean singleRelation = deleteStatement.getUsingRelations() == null
+-                    && deleteStatement.getCommonTableExpressions() == null;
++                    && deleteStatement.getCommonTableExpressions() == null
++                    && query instanceof SelectRelation select && select.getRelation() instanceof TableRelation;
+             ScalarOperator predicate = singleRelation && deleteStatement.getTargetBranch() == null
+                     ? extractPredicateFromOptExpression(logicalPlan.getRoot()) : null;
+             if (predicate != null && connectorMetadata.isPresent()) {
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
+index 8506caae..6e205bcb 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
+@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
+ import com.starrocks.authorization.AccessDeniedException;
+ import com.starrocks.authorization.AuthorizationMgr;
+ import com.starrocks.authorization.ColumnPrivilege;
++import com.starrocks.authorization.DmlTargetPolicyCheck;
+ import com.starrocks.authorization.ExplainCostsPolicyCheck;
+ import com.starrocks.authorization.ObjectType;
+ import com.starrocks.authorization.PrivilegeBuiltinConstants;
+@@ -302,6 +303,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+     public void check(StatementBase statement, ConnectContext context) {
+         visit(statement, context);
+         ExplainCostsPolicyCheck.check(statement, context);
++        DmlTargetPolicyCheck.check(statement, context);
+     }
+ 
+     // --------------------------------- Query Statement -------------------------------------
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
+index 03e7c6d2..a93e64c1 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
+@@ -260,6 +260,9 @@ public class DeleteAnalyzer {
+         // Create table relation with WHERE predicate
+         TableRelation tableRelation = new TableRelation(tableName);
+         AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
++        // A DELETE from a client removes only the rows its user may see: the target's row access policy applies to
++        // the rows it reads (DmlTargetPolicyCheck refuses it when a column mask applies).
++        tableRelation.setNeedRewrittenByPolicy(deleteStatement.isTargetUnderPolicy());
+         Relation relation = tableRelation;
+         if (deleteStatement.getUsingRelations() != null) {
+             for (Relation r : deleteStatement.getUsingRelations()) {
+@@ -346,7 +349,10 @@ public class DeleteAnalyzer {
+             throw new SemanticException("analyze delete failed", e);
+         }
+ 
+-        Relation relation = new TableRelation(tableName);
++        TableRelation targetRelation = new TableRelation(tableName);
++        // As for an Iceberg target: the row access policy applies to the rows a client's DELETE reads.
++        targetRelation.setNeedRewrittenByPolicy(deleteStatement.isTargetUnderPolicy());
++        Relation relation = targetRelation;
+         if (deleteStatement.getUsingRelations() != null) {
+             for (Relation r : deleteStatement.getUsingRelations()) {
+                 relation = new JoinRelation(null, relation, r, null, false);
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
+index 108a1438..24a3c94c 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
+@@ -42,7 +42,19 @@ import com.starrocks.sql.parser.NodePosition;
+ 
+ import java.util.List;
+ 
+-public class DeleteStmt extends DmlStmt {
++public class DeleteStmt extends DmlStmt implements PolicyMarkedDml {
++    private boolean targetUnderPolicy = false;
++
++    @Override
++    public boolean isTargetUnderPolicy() {
++        return targetUnderPolicy;
++    }
++
++    @Override
++    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
++        this.targetUnderPolicy = targetUnderPolicy;
++    }
++
+     // the Iceberg branch to read and write, or null for the main branch
+     private final String targetBranch;
+ 
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
+index 77a3f9ed..8be6ea6a 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
+@@ -20,7 +20,19 @@ import com.starrocks.sql.parser.NodePosition;
+ 
+ import java.util.List;
+ 
+-public class MergeIntoStmt extends DmlStmt {
++public class MergeIntoStmt extends DmlStmt implements PolicyMarkedDml {
++    private boolean targetUnderPolicy = false;
++
++    @Override
++    public boolean isTargetUnderPolicy() {
++        return targetUnderPolicy;
++    }
++
++    @Override
++    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
++        this.targetUnderPolicy = targetUnderPolicy;
++    }
++
+     // the Iceberg branch to read and write, or null for the main branch
+     private final String targetBranch;
+ 
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
+new file mode 100644
+index 00000000..479aff80
+--- /dev/null
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
+@@ -0,0 +1,26 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.sql.ast;
++
++/**
++ * An UPDATE, DELETE or MERGE INTO whose target is subject to the user's security policies, as the relations of a
++ * statement from a client are (SecurityPolicyRewriteRule#markRelationsForRewrite). The target is not a relation
++ * before analysis, so the statement itself carries the mark; statements the FE runs on its own are not marked.
++ */
++public interface PolicyMarkedDml {
++    boolean isTargetUnderPolicy();
++
++    void setTargetUnderPolicy(boolean targetUnderPolicy);
++}
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
+index d8e640a7..4d682cec 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
+@@ -23,7 +23,19 @@ import com.starrocks.sql.parser.NodePosition;
+ import java.util.List;
+ import java.util.Set;
+ 
+-public class UpdateStmt extends DmlStmt {
++public class UpdateStmt extends DmlStmt implements PolicyMarkedDml {
++    private boolean targetUnderPolicy = false;
++
++    @Override
++    public boolean isTargetUnderPolicy() {
++        return targetUnderPolicy;
++    }
++
++    @Override
++    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
++        this.targetUnderPolicy = targetUnderPolicy;
++    }
++
+     // the Iceberg branch to read and write, or null for the main branch
+     private final String targetBranch;
+ 
+diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
+new file mode 100644
+index 00000000..10299a69
+--- /dev/null
++++ b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
+@@ -0,0 +1,274 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.authorization;
++
++import com.starrocks.catalog.TableName;
++import com.starrocks.common.ErrorCode;
++import com.starrocks.common.ErrorReportException;
++import com.starrocks.qe.ConnectContext;
++import com.starrocks.sql.analyzer.Analyzer;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.AstTraverser;
++import com.starrocks.sql.ast.DeleteStmt;
++import com.starrocks.sql.ast.MergeIntoStmt;
++import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
++import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
++import com.starrocks.sql.ast.ParseNode;
++import com.starrocks.sql.ast.PolicyMarkedDml;
++import com.starrocks.sql.ast.Relation;
++import com.starrocks.sql.ast.SelectRelation;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.SubqueryRelation;
++import com.starrocks.sql.ast.TableRelation;
++import com.starrocks.sql.ast.UpdateStmt;
++import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.parser.SqlParser;
++import com.starrocks.utframe.StarRocksAssert;
++import com.starrocks.utframe.UtFrameUtils;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * The policies of an UPDATE, DELETE or MERGE INTO target, as Trino applies them: a mask refuses all three, a row
++ * filter refuses UPDATE and MERGE INTO, and a DELETE under a row filter removes only the rows its user may see.
++ * The relations these statements read from are marked for the policy rewrite before analysis, as a query's are.
++ */
++public class DmlTargetPolicyCheckTest {
++    private static ConnectContext connectContext;
++
++    @BeforeAll
++    public static void beforeClass() throws Exception {
++        UtFrameUtils.createMinStarRocksCluster();
++        connectContext = UtFrameUtils.createDefaultCtx();
++        new StarRocksAssert(connectContext).withDatabase("db_dml").useDatabase("db_dml")
++                .withTable("CREATE TABLE customers (id BIGINT, phone VARCHAR(64)) PRIMARY KEY(id) " +
++                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
++                .withTable("CREATE TABLE customers_dup (id BIGINT, phone VARCHAR(64)) DUPLICATE KEY(id) " +
++                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
++                .withTable("CREATE TABLE other (id BIGINT, v VARCHAR(64)) PRIMARY KEY(id) " +
++                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
++    }
++
++    private static Expr expr(String sql) {
++        return SqlParser.parseSqlToExpr(sql, connectContext.getSessionVariable().getSqlMode());
++    }
++
++    private static StatementBase parse(String sql) {
++        return SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
++    }
++
++    /** Every TableRelation reachable from the nodes, CTE references included. */
++    private static List<TableRelation> tables(List<? extends ParseNode> nodes) {
++        List<TableRelation> found = new ArrayList<>();
++        AstTraverser<Void, Void> collector = new AstTraverser<>() {
++            @Override
++            public Void visitTable(TableRelation relation, Void context) {
++                found.add(relation);
++                return null;
++            }
++        };
++        nodes.stream().filter(n -> n != null).forEach(collector::visit);
++        return found;
++    }
++
++    private interface Body {
++        void run(StatementBase stmt);
++    }
++
++    /** Runs body with a row filter or masks on db_dml.customers and customers_dup; returns what it threw, or null. */
++    private static Throwable withPolicy(String sql, Expr rowFilter, Map<String, Expr> masks, Body body) {
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && t.getTbl().startsWith("customers"))))
++                    .thenReturn(rowFilter);
++            authorizer.when(() -> Authorizer.getColumnMaskingPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && t.getTbl().startsWith("customers")), Mockito.any()))
++                    .thenReturn(masks);
++            StatementBase stmt = parse(sql);
++            try {
++                body.run(stmt);
++                return null;
++            } catch (Throwable t) {
++                return t;
++            }
++        }
++    }
++
++    /** Marks, analyzes and authorizes `sql`, as a statement from a client goes; marked=false as one the FE runs. */
++    private static Throwable run(String sql, Expr rowFilter, Map<String, Expr> masks, boolean marked,
++                                 List<StatementBase> analyzed) {
++        return withPolicy(sql, rowFilter, masks, stmt -> {
++            if (marked) {
++                SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
++            }
++            analyzed.add(stmt);
++            Analyzer.analyze(stmt, connectContext);
++            Authorizer.check(stmt, connectContext);
++        });
++    }
++
++    private static Throwable client(String sql, Expr rowFilter, Map<String, Expr> masks) {
++        return run(sql, rowFilter, masks, true, new ArrayList<>());
++    }
++
++    private static boolean refused(Throwable t, String policy) {
++        return t instanceof ErrorReportException e && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_DML_UNDER_POLICY
++                && e.getMessage().contains(policy);
++    }
++
++    @Test
++    public void aMaskOnTheTargetRefusesUpdateAndDelete() {
++        Map<String, Expr> masks = Map.of("phone", expr("NULL"));
++        Throwable update = client("UPDATE db_dml.customers SET phone = 'y' WHERE phone = '010'", null, masks);
++        Throwable delete = client("DELETE FROM db_dml.customers WHERE phone = '010'", null, masks);
++
++        Assertions.assertTrue(refused(update, "column masking"), String.valueOf(update));
++        Assertions.assertTrue(refused(delete, "column masking"), String.valueOf(delete));
++    }
++
++    @Test
++    public void aRowFilterOnTheTargetRefusesUpdate() {
++        Throwable update = client("UPDATE db_dml.customers SET phone = 'x' WHERE id = 2", expr("id = 1"), Map.of());
++
++        Assertions.assertTrue(refused(update, "row access"), String.valueOf(update));
++    }
++
++    @Test
++    public void aDeleteUnderARowFilterDeletesOnlyVisibleRows() {
++        List<StatementBase> analyzed = new ArrayList<>();
++        Throwable delete = run("DELETE FROM db_dml.customers WHERE id = 2", expr("id = 1"), Map.of(), true, analyzed);
++
++        Assertions.assertNull(delete);
++        // The target the DELETE reads is the policy's view of customers, not the table.
++        SelectRelation select = (SelectRelation) ((DeleteStmt) analyzed.get(0)).getQueryStatement().getQueryRelation();
++        Assertions.assertInstanceOf(SubqueryRelation.class, select.getRelation(), select.getRelation().toString());
++    }
++
++    @Test
++    public void aDeleteThatHandsItsConditionsToTheStorageIsRefusedUnderARowFilter() {
++        // A duplicate key table deletes by condition, without reading rows the filter could narrow.
++        Throwable delete = client("DELETE FROM db_dml.customers_dup WHERE id = 2", expr("id = 1"), Map.of());
++
++        Assertions.assertTrue(refused(delete, "row access"), String.valueOf(delete));
++    }
++
++    @Test
++    public void aPolicyOnTheMergeTargetRefusesMergeInto() {
++        // MERGE INTO needs an Iceberg target to analyze; the check only needs the mark and the target's name.
++        String merge = "MERGE INTO db_dml.customers t USING (SELECT 2 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE";
++        Body markAndCheck = stmt -> {
++            SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
++            DmlTargetPolicyCheck.check(stmt, connectContext);
++        };
++        Throwable filtered = withPolicy(merge, expr("id = 1"), Map.of(), markAndCheck);
++        Throwable masked = withPolicy(merge, null, Map.of("phone", expr("NULL")), markAndCheck);
++
++        Assertions.assertTrue(refused(filtered, "row access"), String.valueOf(filtered));
++        Assertions.assertTrue(refused(masked, "column masking"), String.valueOf(masked));
++        Assertions.assertTrue(filtered.getMessage().contains("MERGE INTO"), filtered.getMessage());
++    }
++
++    @Test
++    public void writesWithoutAPolicyOnTheTargetStayAllowed() {
++        Map<String, Expr> masks = Map.of("phone", expr("NULL"));
++        Throwable none = client("UPDATE db_dml.customers SET phone = 'x' WHERE id = 2", null, Map.of());
++        Throwable other = client("DELETE FROM db_dml.other WHERE id = 2", expr("id = 1"), masks);
++        // Reading a table under a policy is not refused: its relations are rewritten, as in a query.
++        Throwable fromPolicyTable = client("UPDATE db_dml.other SET v = c.phone FROM db_dml.customers c " +
++                "WHERE other.id = c.id", expr("id = 1"), masks);
++
++        Assertions.assertNull(none);
++        Assertions.assertNull(other);
++        Assertions.assertNull(fromPolicyTable);
++    }
++
++    @Test
++    public void statementsTheFeRunsOnItsOwnAreNotChecked() {
++        List<StatementBase> analyzed = new ArrayList<>();
++        Throwable update = run("UPDATE db_dml.customers SET phone = 'x' WHERE id = 2", expr("id = 1"),
++                Map.of("phone", expr("NULL")), false, new ArrayList<>());
++        Throwable delete = run("DELETE FROM db_dml.customers WHERE id = 2", expr("id = 1"), Map.of(), false, analyzed);
++
++        Assertions.assertNull(update);
++        Assertions.assertNull(delete);
++        Assertions.assertFalse(((PolicyMarkedDml) analyzed.get(0)).isTargetUnderPolicy());
++        SelectRelation select = (SelectRelation) ((DeleteStmt) analyzed.get(0)).getQueryStatement().getQueryRelation();
++        Assertions.assertInstanceOf(TableRelation.class, select.getRelation());
++    }
++
++    @Test
++    public void updateAndDeleteSourcesAreMarkedBeforeAnalysis() {
++        UpdateStmt update = (UpdateStmt) parse("WITH w AS (SELECT id FROM db_dml.customers) UPDATE db_dml.other " +
++                "SET v = (SELECT max(phone) FROM db_dml.customers) FROM db_dml.customers c " +
++                "WHERE other.id = c.id AND other.id IN (SELECT id FROM w)");
++        DeleteStmt delete = (DeleteStmt) parse("DELETE FROM db_dml.other USING db_dml.customers c " +
++                "WHERE other.id = c.id AND other.id IN (SELECT id FROM db_dml.customers)");
++
++        SecurityPolicyRewriteRule.markRelationsForRewrite(update);
++        SecurityPolicyRewriteRule.markRelationsForRewrite(delete);
++
++        List<ParseNode> updateParts = new ArrayList<>(update.getCommonTableExpressions());
++        updateParts.addAll(update.getFromRelations());
++        updateParts.add(update.getWherePredicate());
++        update.getAssignments().forEach(a -> updateParts.add(a.getExpr()));
++        List<ParseNode> deleteParts = new ArrayList<>(delete.getUsingRelations());
++        deleteParts.add(delete.getWherePredicate());
++        List<TableRelation> updateTables = tables(updateParts);
++        List<TableRelation> deleteTables = tables(deleteParts);
++
++        // the CTE body, the FROM relation, the CTE reference in WHERE, the subquery in SET
++        Assertions.assertEquals(4, updateTables.size(), updateTables.toString());
++        Assertions.assertEquals(2, deleteTables.size(), deleteTables.toString());
++        Assertions.assertTrue(updateTables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
++        Assertions.assertTrue(deleteTables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
++        Assertions.assertTrue(update.isTargetUnderPolicy());
++        Assertions.assertTrue(delete.isTargetUnderPolicy());
++    }
++
++    @Test
++    public void mergeSourcesAndConditionsAreMarkedBeforeAnalysis() {
++        MergeIntoStmt merge = (MergeIntoStmt) parse("MERGE INTO db_dml.other t " +
++                "USING (SELECT id, phone FROM db_dml.customers) s " +
++                "ON t.id = s.id AND s.id IN (SELECT id FROM db_dml.customers) " +
++                "WHEN MATCHED AND s.phone IN (SELECT phone FROM db_dml.customers) THEN " +
++                "UPDATE SET v = (SELECT max(phone) FROM db_dml.customers) " +
++                "WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, (SELECT min(phone) FROM db_dml.customers))");
++
++        SecurityPolicyRewriteRule.markRelationsForRewrite(merge);
++
++        List<ParseNode> parts = new ArrayList<>(List.of(merge.getSourceRelation(), merge.getMergeCondition()));
++        merge.getWhenClauses().forEach(c -> {
++            parts.add(c.getOptionalCondition());
++            if (c instanceof MergeWhenMatchedUpdateClause u) {
++                u.getAssignments().forEach(a -> parts.add(a.getExpr()));
++            } else if (c instanceof MergeWhenNotMatchedInsertClause i) {
++                parts.addAll(i.getValues());
++            }
++        });
++        List<TableRelation> tables = tables(parts);
++
++        // source, ON, WHEN condition, UPDATE SET value, INSERT value
++        Assertions.assertEquals(5, tables.size(), tables.toString());
++        Assertions.assertTrue(tables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
++        Assertions.assertTrue(merge.isTargetUnderPolicy());
++    }
++}
+diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
+new file mode 100644
+index 00000000..5e32f2d5
+--- /dev/null
++++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
+@@ -0,0 +1,91 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.sql.plan;
++
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
++import com.starrocks.catalog.TableName;
++import com.starrocks.common.util.UUIDUtil;
++import com.starrocks.connector.ConnectorMetadata;
++import com.starrocks.connector.MockedMetadataMgr;
++import com.starrocks.connector.iceberg.MockIcebergMetadata;
++import com.starrocks.planner.IcebergMetadataDeleteNode;
++import com.starrocks.sql.StatementPlanner;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
++import com.starrocks.sql.parser.SqlParser;
++import com.starrocks.thrift.TExplainLevel;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
++
++import java.util.Map;
++
++/**
++ * A DELETE under a row access policy removes only the rows its user may see (DmlTargetPolicyCheck). Iceberg can
++ * delete whole files from the DELETE's predicate alone, which would drop the policy's filter: such a DELETE must be
++ * planned as a scan of the rows it removes.
++ */
++public class IcebergDeleteUnderRowFilterPlanTest extends PlanTestBase {
++    private static final String DELETE = "DELETE FROM iceberg0.unpartitioned_db.t0_v2 WHERE id > 0";
++
++    @BeforeAll
++    public static void beforeClass() throws Exception {
++        PlanTestBase.beforeClass();
++        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
++        // Every file matches the predicate, as `id > 0` on a table of positive ids does.
++        MockedMetadataMgr metadataMgr = (MockedMetadataMgr) connectContext.getGlobalStateMgr().getMetadataMgr();
++        ConnectorMetadata metadata = Mockito.spy(metadataMgr
++                .getOptionalMetadata(MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME).orElseThrow());
++        Mockito.doReturn(true).when(metadata).canDeleteUsingMetadata(Mockito.any(), Mockito.any());
++        metadataMgr.registerMockedMetadata(MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME, metadata);
++    }
++
++    private static ExecPlan plan(Expr rowFilter) throws Exception {
++        connectContext.setQueryId(UUIDUtil.genUUID());
++        connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
++        connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && "t0_v2".equals(t.getTbl())))).thenReturn(rowFilter);
++            authorizer.when(() -> Authorizer.getColumnMaskingPolicy(Mockito.any(), Mockito.any(), Mockito.any()))
++                    .thenReturn(Map.of());
++            StatementBase statement = SqlParser.parse(DELETE, connectContext.getSessionVariable()).get(0);
++            SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
++            return StatementPlanner.plan(statement, connectContext);
++        }
++    }
++
++    private static boolean isMetadataDelete(ExecPlan plan) {
++        return plan.getFragments().get(0).getPlanRoot() instanceof IcebergMetadataDeleteNode;
++    }
++
++    @Test
++    public void withoutAPolicyWholeFilesAreDeletedFromThePredicate() throws Exception {
++        Assertions.assertTrue(isMetadataDelete(plan(null)));
++    }
++
++    @Test
++    public void underARowFilterTheRowsAreScannedThroughThePolicy() throws Exception {
++        ExecPlan plan = plan(SqlParser.parseSqlToExpr("id = 1", connectContext.getSessionVariable().getSqlMode()));
++
++        Assertions.assertFalse(isMetadataDelete(plan));
++        String explain = plan.getExplainString(TExplainLevel.NORMAL);
++        Assertions.assertTrue(explain.contains("id = 1"), explain);
++    }
++}
+diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+index 1046492c..c1a3d1bb 100644
+--- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
++++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+@@ -288,6 +288,8 @@ public enum ErrorCode {
+             "Access denied; %s names no credentials of its own for its storage, so it would run with the cluster's " +
+                     "own identity (instance profile, default credential chain, managed identity, keytab or " +
+                     "configured keys), which needs the OPERATE privilege on SYSTEM"),
++    ERR_ACCESS_DENIED_DML_UNDER_POLICY(5215, new byte[] {'4', '2', '0', '0', '0'},
++            "Access denied; %s is not allowed on table %s because a %s policy on it applies to this user"),
+ 
+     /**
+      * 5300 - 5399: Lock and Transaction
+-- 
+2.50.1 (Apple Git-155)
+

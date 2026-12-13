@@ -1,4 +1,4 @@
-From 7c627fa52a7c7fdcd5c26d4463f321e06db9d08c Mon Sep 17 00:00:00 2001
+From 69148cf5382a846075baa3f838c24722de8e3acd Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:14:11 +0700
 Subject: [PATCH] Keep hidden columns hidden from * when a security policy
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 7f39aa4acc6..909335f6ef8 100644
+index 7f39aa4a..909335f6 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 @@ -34,6 +34,8 @@ import java.util.ArrayList;
@@ -62,10 +62,10 @@ index 7f39aa4acc6..909335f6ef8 100644
 +    }
  }
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index 4ff1b65392a..adbea164e39 100644
+index 020cbff5..5ca8f408 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-@@ -828,6 +828,7 @@ public class QueryAnalyzer {
+@@ -961,6 +961,7 @@ public class QueryAnalyzer {
                  } else {
                      r.setNeedRewrittenByPolicy(false);
                      SubqueryRelation subqueryRelation = new SubqueryRelation(policyRewriteQuery);
@@ -73,7 +73,7 @@ index 4ff1b65392a..adbea164e39 100644
  
                      // If an alias exists, rewrite the alias into subquery to ensure
                      // that the original expression can be resolved correctly.
-@@ -1467,8 +1468,9 @@ public class QueryAnalyzer {
+@@ -1637,8 +1638,9 @@ public class QueryAnalyzer {
                      fieldResolveName = field.getName();
                  }
  
@@ -85,7 +85,7 @@ index 4ff1b65392a..adbea164e39 100644
              }
              Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
-index e9629fff7a9..2d34e79d169 100644
+index e9629fff..2d34e79d 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
 @@ -18,14 +18,20 @@ import com.starrocks.sql.analyzer.FieldId;
@@ -126,7 +126,7 @@ index e9629fff7a9..2d34e79d169 100644
          return queryStatement.getQueryRelation().getColumnReferences();
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 new file mode 100644
-index 00000000000..8392301e55c
+index 00000000..8392301e
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 @@ -0,0 +1,147 @@
