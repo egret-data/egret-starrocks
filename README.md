@@ -27,9 +27,10 @@ until a StarRocks release contains it, any StarRocks with Iceberg catalogs is ex
 | `0010` | A Paimon system table (`orders$files`, `$snapshots`, `$partitions`, ...) is a separate table to Ranger, so the base table's row filter and column mask did not apply to it: a user under a row filter read every partition value, file path and per-column minimum/maximum, and the snapshot history, of the rows the filter hides (probe check C14-paimon, H7). It is now refused when a row access or column masking policy on the base table applies to the user; a user with no policy on it reads the system tables as before. | No upstream issue or fix yet. |
 | `0011` | Not a security fix. `DROP TABLE ... FORCE` on an Iceberg REST catalog ignored `FORCE`: StarRocks sent `DELETE .../tables/<t>` without `purgeRequested=true`, so the catalog server (Polaris, ...) removed only the catalog entry and every data, manifest and metadata file stayed in object storage. `FORCE` now sends `purgeRequested=true`. A plain `DROP TABLE` is unchanged. A server that refuses the purge (Polaris without `polaris.config.drop-with-purge.enabled`) fails the statement with its message and keeps the table. Reproduced on 4.1.7 with Polaris 1.5.0 (tcpdump of the REST calls, object counts in storage before and after). | No upstream issue or fix yet; 4.2.0 and `main` still ignore the argument (checked 2026-12-13). |
 | `0012` | Not a security fix. On a PostgreSQL JDBC catalog, a filter on a column whose name is not all lower case failed with `zero-length delimited identifier`: StarRocks stores such a column under its quoted name (`` `"TradingDate"` ``) and quoted it a second time in the pushed-down `WHERE` (`""TradingDate""`), while the select list kept it as is. The filter now quotes a column name only when it is not already quoted, as the select list does. Column names are unchanged, so queries on existing catalogs keep working. | No upstream issue or fix yet; `main` has the same code (checked 2026-12-04), and so does 4.2.0. |
+| `0013` | `MERGE INTO` (new in 4.2.0), `UPDATE` and `DELETE` were analyzed without the user's masks and row filters: the policy marking ran before the analyzer built their query, so it reached none of their relations. A user under a mask and a row filter copied every row of a table in the clear into a table they may read (`MERGE INTO t USING orders ... INSERT *`, `UPDATE t ... FROM orders`), tested hidden values through `WHEN`/`ON`/`WHERE` conditions, copied a masked column into another (`UPDATE SET region = email`), and changed or removed rows the filter hides. The relations these statements read from are now rewritten as a query's are, and the target follows Trino's rules (error 5215 when refused): a column mask on the target refuses `MERGE INTO`, `UPDATE` and `DELETE`, since a mask cannot be applied to a write without writing the masked values back or matching on them; a row filter refuses `MERGE INTO` and `UPDATE`; a `DELETE` under a row filter only runs and removes only the rows the user may see (a duplicate, aggregate or unique key table deletes by condition without reading rows, so it is refused there, and an Iceberg `DELETE` under a filter is never turned into a metadata delete of whole files). Statements the FE runs itself (statistics, history) are not marked and not checked. `INSERT` into a target under a policy is unchanged, as before. Measured on 4.2.0 with Iceberg v2 tables (`tests/e2e/merge_checks.py`). | No upstream issue or fix yet. |
 
 Drop a patch when the upstream release in `UPSTREAM` contains it. Checked against 4.2.0 on 2026-12-13: it contains
-none of `0001` to `0012`, so all twelve were rebased onto it. 4.2.0 adds Iceberg metadata tables (`entries`,
+none of `0001` to `0012`, so all twelve were rebased onto it; `0013` is new with 4.2.0. 4.2.0 adds Iceberg metadata tables (`entries`,
 `all_data_files`, `all_delete_files`, `all_manifests`, `all_entries`, `properties`); they are `MetadataTable`s, so
 `0001` covers them.
 
@@ -68,7 +69,9 @@ tests/e2e/run.sh ghcr.io/egret-data/egret-starrocks-allin1:4.2.0-egret.1
 serves the policies in `tests/e2e/policies.py`. `tests/e2e/checks.py` then reads through every path
 (text protocol, SQL `PREPARE`, binary protocol, `EXECUTE AS` + binary protocol, Iceberg tables with
 `plan_mode = distributed`, metadata tables) as users with no policy, with a mask and a row filter,
-and with plain grants, and fails on any result the policies do not allow.
+and with plain grants, and fails on any result the policies do not allow. `tests/e2e/merge_checks.py` does the
+same for `MERGE INTO`, `UPDATE` and `DELETE` on Iceberg v2 tables: what they read from a table under a policy, and
+what they may do to a target under one.
 
 Run it against the official image too: the checks tagged with a patch number must fail there, which
 shows that each check detects what its patch fixes. Checks tagged `-` (controls) and `guard` (a
@@ -81,6 +84,12 @@ check failed as on 4.1.7 (bob read clear phone numbers through `PREPARE` and the
 `orders$files` bounds, bob read every row and column through the HTTP SQL API and Arrow Flight SQL, ...), plus
 the two `[tag]` checks that go through those paths; the audit checks fail there because the official image has no
 AuditLoader.
+
+With `0013` on the same day: 57/57 checks, 33/33 `MERGE INTO`/`UPDATE`/`DELETE` checks and 10/10 audit checks
+against `4.2.0-egret.1`. The official 4.2.0 image passes 7/33 of these, the controls and guards: every `0013` check
+fails there (merle copied `orders` in the clear into a table through `MERGE INTO ... INSERT *`, tested hidden
+values through `WHEN`, `ON` and `WHERE`, copied a masked column into another, and updated or deleted rows the row
+filter hides).
 
 Result on 2026-11-03 against `4.1.7-egret.3` (patches `0001` to `0007`) with the checks for `0008` and
 `0009` added: 45/51 passed, and the 6 failures were exactly those checks (bob, under a row filter, read

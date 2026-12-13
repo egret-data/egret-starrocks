@@ -67,6 +67,8 @@ stack_wait_tags
 status=0
 echo "checks start $(date -u +%T)"
 "$PY" -I "$HERE/checks.py" "$SR_PORT" "$SR_HTTP_PORT" "$FE_FLIGHT_PORT" || status=1
+echo "merge checks start $(date -u +%T)"
+"$PY" -I "$HERE/merge_checks.py" "$SR_PORT" "$SR_HTTP_PORT" "$FE_FLIGHT_PORT" || status=1
 echo "audit checks start $(date -u +%T)"
 if ! "$PY" -I "$HERE/audit_checks.py" "$SR_PORT"; then
     status=1

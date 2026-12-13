@@ -13,7 +13,7 @@ import mysql.connector
 
 PORT = HTTP_PORT = FLIGHT_PORT = None
 # loader and nat exist only on a probe stack (policies.py --probe).
-PASSWORDS = {"root": "", "alice": "alicepw", "bob": "bobpw", "eve": "evepw", "svc": "svcpw", "tina": "tinapw", "mallory": "mallorypw",
+PASSWORDS = {"root": "", "alice": "alicepw", "bob": "bobpw", "eve": "evepw", "svc": "svcpw", "tina": "tinapw", "mallory": "mallorypw", "merle": "merlepw",
              "loader": "loaderpw", "nat": "natpw"}
 DENIED = "DENIED"
 
@@ -39,7 +39,7 @@ def run(fn):
     try:
         return fn()
     except mysql.connector.Error as e:
-        if e.errno in (5203, 5204, 5210, 5211, 5212, 5213, 5214) or "Access denied" in str(e):
+        if e.errno in (5203, 5204, 5210, 5211, 5212, 5213, 5214, 5215) or "Access denied" in str(e):
             return DENIED
         return f"ERROR {e.errno}: {e.msg}"
     except Exception as e:  # a broken check must report, not stop the run

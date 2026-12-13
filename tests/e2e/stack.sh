@@ -149,6 +149,7 @@ CREATE USER eve IDENTIFIED BY 'evepw';
 CREATE USER svc IDENTIFIED BY 'svcpw';
 CREATE USER mallory IDENTIFIED BY 'mallorypw';
 CREATE USER tina IDENTIFIED BY 'tinapw';
+CREATE USER merle IDENTIFIED BY 'merlepw';
 EOF
 }
 
