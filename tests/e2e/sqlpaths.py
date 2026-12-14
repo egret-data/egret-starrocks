@@ -39,7 +39,7 @@ def run(fn):
     try:
         return fn()
     except mysql.connector.Error as e:
-        if e.errno in (5203, 5204, 5210, 5211, 5212, 5213, 5214, 5215) or "Access denied" in str(e):
+        if e.errno in (5203, 5204, 5210, 5211, 5212, 5213, 5214, 5215, 5216) or "Access denied" in str(e):
             return DENIED
         return f"ERROR {e.errno}: {e.msg}"
     except Exception as e:  # a broken check must report, not stop the run
@@ -76,6 +76,22 @@ def binary(user, sql_template, execute_as=None):
         cur = conn.cursor(prepared=True)
         cur.execute(sql_template.format(p="CAST(%s AS BIGINT)"), ("0",))
         return norm(cur.fetchall())
+    return run(go)
+
+
+def query_dump(user, catalog_db, sql):
+    """The FE's query dump (POST /api/query_dump?db=<catalog>.<db>): the plan of `sql` with the column statistics of
+    the tables it reads. The dump JSON, or DENIED when the FE refuses it (403)."""
+    def go():
+        auth = base64.b64encode(f"{user}:{PASSWORDS[user]}".encode()).decode()
+        req = urllib.request.Request(f"http://127.0.0.1:{HTTP_PORT}/api/query_dump?db={catalog_db}&mock=false",
+                                     data=sql.encode(), method="POST", headers={"Authorization": f"Basic {auth}"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            return DENIED if e.code == 403 or "Access denied" in body else f"ERROR {e.code} {body[:200]}"
     return run(go)
 
 

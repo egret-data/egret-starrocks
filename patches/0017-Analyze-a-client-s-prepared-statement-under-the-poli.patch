@@ -1,0 +1,297 @@
+From 575173e3ee1b7293245fac9f2fdc722cfc1181fa Mon Sep 17 00:00:00 2001
+From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
+Date: Mon, 14 Dec 2026 19:35:01 +0700
+Subject: [PATCH 17/17] Analyze a client's prepared statement under the
+ policies in force at each EXECUTE
+
+A prepared statement is analyzed again on every EXECUTE, but the analyzer
+replaces a relation under a row access or column masking policy with the
+policy's subquery in the statement itself. The next analysis found that
+subquery, not the table: every EXECUTE kept the masks and row filters of
+the first analysis, and a policy added, tightened or removed after the
+PREPARE never reached a statement prepared before it, for as long as the
+connection lived. Connection pools and drivers that prepare once
+(COM_STMT_PREPARE) kept a user's old policies indefinitely.
+
+An EXECUTE of a statement a client prepared (one markRelationsForRewrite
+marked) now runs a statement parsed again from the PREPARE's text and
+marked again, analyzed under the policies in force at that EXECUTE. Its
+plan is not taken from or put in the prepared statement's plan cache,
+which would keep the old policies too. Statements the FE prepares itself
+are not marked and run as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../SecurityPolicyRewriteRule.java            |  35 +++++
+ .../java/com/starrocks/qe/StmtExecutor.java   |  11 +-
+ .../PreparedStatementPolicyTest.java          | 137 ++++++++++++++++++
+ 3 files changed, 181 insertions(+), 2 deletions(-)
+ create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+index 9ec296de26..0c38bd4780 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
++++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+@@ -14,10 +14,12 @@
+ 
+ package com.starrocks.authorization;
+ 
++import com.google.common.base.Preconditions;
+ import com.google.common.collect.MapMaker;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.TableName;
+ import com.starrocks.qe.ConnectContext;
++import com.starrocks.qe.SessionVariable;
+ import com.starrocks.sql.analyzer.AnalyzerUtils;
+ import com.starrocks.sql.analyzer.Authorizer;
+ import com.starrocks.sql.ast.AstTraverser;
+@@ -28,7 +30,9 @@ import com.starrocks.sql.ast.MergeIntoStmt;
+ import com.starrocks.sql.ast.MergeWhenClause;
+ import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
+ import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
++import com.starrocks.sql.ast.OriginStatement;
+ import com.starrocks.sql.ast.ParseNode;
++import com.starrocks.sql.ast.PrepareStmt;
+ import com.starrocks.sql.ast.QueryStatement;
+ import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.SelectList;
+@@ -45,6 +49,7 @@ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.ast.expression.SlotRef;
+ import com.starrocks.sql.ast.expression.UserVariableHint;
+ import com.starrocks.sql.parser.NodePosition;
++import com.starrocks.sql.parser.SqlParser;
+ 
+ import java.util.ArrayList;
+ import java.util.Collections;
+@@ -64,12 +69,17 @@ public class SecurityPolicyRewriteRule {
+     private static final Set<StatementBase> DML_TARGETS_UNDER_POLICY =
+             Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+ 
++    /** The statements markRelationsForRewrite marked: those of a client, kept by identity as above. */
++    private static final Set<StatementBase> MARKED_STATEMENTS =
++            Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
++
+     /**
+      * Marks every relation of a user statement so the analyzer applies the column masking and row access
+      * policies to it. Every entry point that runs a user's SQL must call this before analysis: a relation
+      * that is not marked is read without any mask or row filter.
+      */
+     public static void markRelationsForRewrite(StatementBase statement) {
++        MARKED_STATEMENTS.add(statement);
+         PolicyRelationMarker marker = new PolicyRelationMarker();
+         marker.visit(statement);
+         // A SET_USER_VARIABLE hint runs its queries before the statement, apart from it (StmtExecutor).
+@@ -82,6 +92,31 @@ public class SecurityPolicyRewriteRule {
+         }
+     }
+ 
++    /**
++     * The statement an EXECUTE of a client's prepared statement runs: parsed again from the PREPARE's text and
++     * marked, so that it is analyzed under the policies in force now. The analyzer replaces a relation under a policy
++     * with the policy's subquery in the statement itself, so analyzing the prepared statement again, as every EXECUTE
++     * did, kept the masks and row filters of the first analysis: a policy changed after PREPARE never reached a
++     * statement prepared before it, for as long as the connection lived. A statement the FE prepared itself is
++     * returned as is.
++     */
++    public static PrepareStmt freshPreparedStatement(PrepareStmt prepared, SessionVariable sessionVariable) {
++        OriginStatement origin = prepared.getOrigStmt();
++        if (!MARKED_STATEMENTS.contains(prepared) || origin == null || origin.originStmt == null) {
++            return prepared;
++        }
++        List<StatementBase> statements = SqlParser.parse(origin.originStmt, sessionVariable);
++        Preconditions.checkState(origin.idx < statements.size(), "prepared statement %s: no statement %s in its text",
++                prepared.getName(), origin.idx);
++        StatementBase statement = statements.get(origin.idx);
++        PrepareStmt fresh = statement instanceof PrepareStmt parsed
++                ? new PrepareStmt(prepared.getName(), parsed.getInnerStmt(), parsed.getParameters())
++                : new PrepareStmt(prepared.getName(), statement, new ArrayList<>());
++        fresh.setOrigStmt(origin);
++        markRelationsForRewrite(fresh);
++        return fresh;
++    }
++
+     /**
+      * Whether markRelationsForRewrite marked this INSERT, UPDATE, DELETE or MERGE INTO, i.e. it comes from a client
+      * and its target is subject to its user's security policies. Statements the FE runs on its own are not marked.
+diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
+index 6b99622793..3215c89bdd 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
+@@ -51,6 +51,7 @@ import com.starrocks.authorization.ExplainCostsPolicyCheck;
+ import com.starrocks.authorization.ObjectType;
+ import com.starrocks.authorization.PrivilegeException;
+ import com.starrocks.authorization.PrivilegeType;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Catalog;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.Database;
+@@ -875,7 +876,11 @@ public class StmtExecutor {
+                                 "prepare statement can't be found @ %s, maybe has expired",
+                                 executeStmt.getStmtName());
+                     }
+-                    PrepareStmt prepareStmt = prepareStmtContext.getStmt();
++                    PrepareStmt preparedStmt = prepareStmtContext.getStmt();
++                    // A client's statement is analyzed afresh, under the policies in force now; its plan is not
++                    // cached, as the cache would keep the masks and row filters of the PREPARE.
++                    PrepareStmt prepareStmt = SecurityPolicyRewriteRule.freshPreparedStatement(preparedStmt,
++                            context.getSessionVariable());
+                     parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
+                     parsedStmt.setOrigStmt(originStmt);
+ 
+@@ -884,7 +889,9 @@ public class StmtExecutor {
+                     }
+ 
+                     try {
+-                        execPlan = PrepareStmtPlanner.plan(executeStmt, parsedStmt, context);
++                        execPlan = prepareStmt != preparedStmt
++                                ? StatementPlanner.plan(parsedStmt, context)
++                                : PrepareStmtPlanner.plan(executeStmt, parsedStmt, context);
+                     } catch (SemanticException e) {
+                         if (e.getMessage().contains("Unknown partition")) {
+                             throw new SemanticException(e.getMessage() +
+diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
+new file mode 100644
+index 0000000000..f5b2b9e1d4
+--- /dev/null
++++ b/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
+@@ -0,0 +1,137 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.authorization;
++
++import com.starrocks.catalog.TableName;
++import com.starrocks.qe.ConnectContext;
++import com.starrocks.sql.analyzer.Analyzer;
++import com.starrocks.sql.analyzer.AstToSQLBuilder;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.OriginStatement;
++import com.starrocks.sql.ast.PrepareStmt;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.ast.expression.IntLiteral;
++import com.starrocks.sql.parser.SqlParser;
++import com.starrocks.utframe.StarRocksAssert;
++import com.starrocks.utframe.UtFrameUtils;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
++
++import java.util.List;
++import java.util.concurrent.atomic.AtomicReference;
++
++/**
++ * A prepared statement is analyzed again on every EXECUTE, but the analyzer replaces a relation under a policy with
++ * the policy's subquery in the statement itself: the second analysis found the subquery of the first, and a policy
++ * changed after PREPARE never reached the statement. A client's EXECUTE now runs a statement parsed again from the
++ * PREPARE's text, so it is analyzed under the policies in force at that EXECUTE.
++ */
++public class PreparedStatementPolicyTest {
++    private static ConnectContext connectContext;
++    private static final AtomicReference<String> ROW_FILTER = new AtomicReference<>();
++
++    @BeforeAll
++    public static void beforeClass() throws Exception {
++        UtFrameUtils.createMinStarRocksCluster();
++        connectContext = UtFrameUtils.createDefaultCtx();
++        new StarRocksAssert(connectContext).withDatabase("db_ps").useDatabase("db_ps")
++                .withTable("CREATE TABLE t (id BIGINT, region VARCHAR(16)) DUPLICATE KEY(id) " +
++                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
++    }
++
++    private static Expr expr(String sql) {
++        return SqlParser.parseSqlToExpr(sql, connectContext.getSessionVariable().getSqlMode());
++    }
++
++    private static PrepareStmt prepare(String sql, boolean fromClient) {
++        StatementBase stmt = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
++        PrepareStmt prepared = stmt instanceof PrepareStmt p ? p : new PrepareStmt("", stmt, List.of());
++        prepared.setOrigStmt(new OriginStatement(sql, 0));
++        if (fromClient) {
++            SecurityPolicyRewriteRule.markRelationsForRewrite(prepared);
++        }
++        return prepared;
++    }
++
++    /** Analyzes an EXECUTE of `prepared` with the parameter 0 under the row filter in ROW_FILTER; its SQL. */
++    private static String execute(PrepareStmt prepared) {
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && "t".equals(t.getTbl()))))
++                    .thenAnswer(invocation -> expr(ROW_FILTER.get()));
++            StatementBase stmt = prepared.assignValues(List.of(new IntLiteral(0)));
++            Analyzer.analyze(stmt, connectContext);
++            return AstToSQLBuilder.toSQL(stmt);
++        }
++    }
++
++    @Test
++    public void analyzingThePreparedStatementAgainKeepsTheFirstPolicy() {
++        PrepareStmt prepared = prepare("PREPARE p1 FROM 'SELECT id FROM db_ps.t WHERE id > ?'", true);
++
++        ROW_FILTER.set("region = 'us'");
++        String first = execute(prepared);
++        ROW_FILTER.set("region = 'eu'");
++        String second = execute(prepared);
++
++        // What every EXECUTE did before: the first policy stays in the statement.
++        Assertions.assertTrue(first.contains("'us'"), first);
++        Assertions.assertTrue(second.contains("'us'") && !second.contains("'eu'"), second);
++    }
++
++    @Test
++    public void anExecuteOfAClientStatementRunsUnderThePolicyInForceNow() {
++        PrepareStmt prepared = prepare("PREPARE p2 FROM 'SELECT id FROM db_ps.t WHERE id > ?'", true);
++        ROW_FILTER.set("region = 'us'");
++        execute(prepared);
++
++        ROW_FILTER.set("region = 'eu'");
++        PrepareStmt fresh = SecurityPolicyRewriteRule.freshPreparedStatement(prepared,
++                connectContext.getSessionVariable());
++        String sql = execute(fresh);
++
++        Assertions.assertNotSame(prepared, fresh);
++        Assertions.assertEquals("p2", fresh.getName());
++        Assertions.assertEquals(1, fresh.getParameters().size());
++        Assertions.assertTrue(sql.contains("'eu'") && !sql.contains("'us'"), sql);
++    }
++
++    /** COM_STMT_PREPARE: the text is the statement itself, with its parameters; the name is the statement id. */
++    @Test
++    public void aBinaryProtocolStatementIsParsedAgainUnderItsId() {
++        PrepareStmt prepared = prepare("SELECT id FROM db_ps.t WHERE id > ?", true);
++        prepared.setName("7");
++
++        PrepareStmt fresh = SecurityPolicyRewriteRule.freshPreparedStatement(prepared,
++                connectContext.getSessionVariable());
++
++        Assertions.assertNotSame(prepared, fresh);
++        Assertions.assertEquals("7", fresh.getName());
++        Assertions.assertEquals(1, fresh.getParameters().size());
++    }
++
++    /** A statement the FE prepared itself is not marked for the policy rewrite: it runs as prepared. */
++    @Test
++    public void aStatementNotFromAClientIsKept() {
++        PrepareStmt prepared = prepare("PREPARE p3 FROM 'SELECT id FROM db_ps.t WHERE id > ?'", false);
++
++        Assertions.assertSame(prepared, SecurityPolicyRewriteRule.freshPreparedStatement(prepared,
++                connectContext.getSessionVariable()));
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

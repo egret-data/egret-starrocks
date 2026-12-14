@@ -1,7 +1,7 @@
-From dd2d0f04c557207b484b39bc949c6519e68b6d5d Mon Sep 17 00:00:00 2001
+From 450b3e04202056041f9860967dce58b3bc2f368c Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH] Require OPERATE on SYSTEM for storage access with the
+Subject: [PATCH 09/17] Require OPERATE on SYSTEM for storage access with the
  cluster's identity
 
 BROKER LOAD, EXPORT, SELECT ... INTO OUTFILE and CREATE EXTERNAL TABLE ...
@@ -17,29 +17,93 @@ credential providers.
 These statements now need OPERATE on SYSTEM (error 5214) unless every
 location is on an object store and the properties carry that store's own
 credentials and turn on no cluster-identity switch; the switches take
-precedence over keys. HDFS and local paths always need it.
+precedence over keys. HDFS and local paths always need it. A credential
+counts only under the exact property name the storage client reads, which
+is case-sensitive (AWS.S3.ACCESS_KEY leaves the S3 client on the cluster's
+identity); a switch counts in any case. A statement through a named broker
+(WITH BROKER 'name', or broker.name for OUTFILE) always needs OPERATE: the
+broker process reads only the Hadoop fs.* keys, and otherwise the
+credentials of its own host.
+
+FILES() follows the same rule, in place of the OPERATE that every use of it
+needed: with the user's own credentials for the store it reaches nothing the
+user could not reach with any other client.
 
 PrivilegeCheckerTest's load and export cases, which test table privileges,
 now name their own keys.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ServerStorageIdentityCheck.java           | 156 +++++++++++++++
- .../sql/analyzer/AuthorizerStmtVisitor.java   |  23 +++
+ .../authorization/FilesFunctionPrivilege.java |  23 +-
+ .../ServerStorageIdentityCheck.java           | 176 +++++++++++++++
+ .../sql/analyzer/AuthorizerStmtVisitor.java   |  22 ++
+ .../sql/analyzer/InsertAnalyzer.java          |   2 +-
+ .../starrocks/sql/analyzer/QueryAnalyzer.java |   2 +-
+ .../sql/analyzer/ShowStmtAnalyzer.java        |   2 +-
  .../com/starrocks/sql/ast/OutFileClause.java  |   4 +
- .../ServerStorageIdentityCheckTest.java       | 183 ++++++++++++++++++
- .../sql/analyzer/PrivilegeCheckerTest.java    |  10 +-
- .../java/com/starrocks/common/ErrorCode.java  |   4 +
- 6 files changed, 376 insertions(+), 4 deletions(-)
+ .../FilesFunctionPrivilegeTest.java           |  27 ++-
+ .../ServerStorageIdentityCheckTest.java       | 210 ++++++++++++++++++
+ .../sql/analyzer/PrivilegeCheckerTest.java    |  14 +-
+ .../java/com/starrocks/common/ErrorCode.java  |   8 +-
+ 11 files changed, 473 insertions(+), 17 deletions(-)
  create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 
+diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
+index 39c0337c4a..6d68be60d5 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
++++ b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
+@@ -14,26 +14,39 @@
+ 
+ package com.starrocks.authorization;
+ 
++import com.google.common.base.Splitter;
++import com.starrocks.catalog.TableFunctionTable;
+ import com.starrocks.common.ErrorCode;
+ import com.starrocks.common.ErrorReportException;
+ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.sql.analyzer.Authorizer;
+ 
++import java.util.List;
++import java.util.Map;
++
+ /**
+- * FILES() reads and writes object storage directly: no table privilege, column mask or row filter applies to
+- * it, and with "aws.s3.use_instance_profile" it uses the BE's own cloud identity, which can reach the data
+- * files of every table. So every use of it (SELECT ... FROM FILES, INSERT INTO FILES, DESC FILES) needs the
+- * OPERATE privilege on SYSTEM.
++ * FILES() reads and writes object storage directly, with no table privilege, column mask or row filter. With the
++ * user's own credentials for the store it reaches nothing the user could not reach with any other client; without
++ * them, or with a cluster-identity switch ("aws.s3.use_instance_profile", ...), it runs with the FE's and BE's own
++ * identity, which can reach the data files of every table. So a use of it (SELECT ... FROM FILES, INSERT INTO
++ * FILES, DESC FILES) needs the OPERATE privilege on SYSTEM exactly when BROKER LOAD, EXPORT and OUTFILE do: when
++ * it would run with the cluster's identity ({@link ServerStorageIdentityCheck#usesServerIdentity}). HDFS and local
++ * paths always need it.
+  */
+ public final class FilesFunctionPrivilege {
+     private FilesFunctionPrivilege() {
+     }
+ 
+-    public static void check(ConnectContext context) {
++    public static void check(ConnectContext context, Map<String, String> properties) {
+         if (context == null || context.getCurrentUserIdentity() == null) {
+             // Internal work with no user session (a pre-split of an insert already checked here).
+             return;
+         }
++        String path = properties == null ? null : properties.get(TableFunctionTable.PROPERTY_PATH);
++        List<String> paths = path == null ? List.of() : Splitter.on(",").trimResults().omitEmptyStrings().splitToList(path);
++        if (!ServerStorageIdentityCheck.usesServerIdentity(paths, properties)) {
++            return;
++        }
+         try {
+             Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
+         } catch (AccessDeniedException e) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
 new file mode 100644
-index 00000000..3208c809
+index 0000000000..eac81d2b98
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,176 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -60,6 +124,7 @@ index 00000000..3208c809
 +import com.starrocks.common.ErrorReportException;
 +import com.starrocks.qe.ConnectContext;
 +import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.BrokerDesc;
 +
 +import java.net.URI;
 +import java.util.Collection;
@@ -106,10 +171,27 @@ index 00000000..3208c809
 +
 +    public static void check(ConnectContext context, String statementKind, Collection<String> paths,
 +                             Map<String, String> properties) {
++        check(context, statementKind, paths, properties, false);
++    }
++
++    /**
++     * As {@link #check(ConnectContext, String, Collection, Map)} for a statement that runs through a broker
++     * ({@code WITH BROKER}). A named broker process reads only the Hadoop {@code fs.*} keys and otherwise uses the
++     * credentials of its own host, whatever {@code aws.s3.*} or other keys the statement gives: it always runs with
++     * an identity that is not the user's.
++     */
++    public static void check(ConnectContext context, String statementKind, Collection<String> paths,
++                             BrokerDesc brokerDesc) {
++        check(context, statementKind, paths, brokerDesc == null ? Map.of() : brokerDesc.getProperties(),
++                brokerDesc != null && brokerDesc.hasBroker());
++    }
++
++    private static void check(ConnectContext context, String statementKind, Collection<String> paths,
++                              Map<String, String> properties, boolean namedBroker) {
 +        if (context == null || context.getCurrentUserIdentity() == null) {
 +            return;
 +        }
-+        if (!usesServerIdentity(paths, properties)) {
++        if (!namedBroker && !usesServerIdentity(paths, properties)) {
 +            return;
 +        }
 +        try {
@@ -120,17 +202,19 @@ index 00000000..3208c809
 +    }
 +
 +    public static boolean usesServerIdentity(Collection<String> paths, Map<String, String> properties) {
-+        Map<String, String> props = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-+        if (properties != null) {
-+            props.putAll(properties);
-+        }
++        Map<String, String> props = properties == null ? Map.of() : properties;
++        // A switch or a credential file is looked for in any case, which can only refuse more. The credentials
++        // themselves are looked up exactly as the storage clients read them, which is case-sensitive: a key they
++        // do not read (AWS.S3.ACCESS_KEY) leaves them on the cluster's identity, and must not count as the user's.
++        Map<String, String> anyCase = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
++        anyCase.putAll(props);
 +        for (String key : SERVER_IDENTITY_SWITCHES) {
-+            if (Boolean.parseBoolean(props.getOrDefault(key, "false").trim())) {
++            if (Boolean.parseBoolean(anyCase.getOrDefault(key, "false").trim())) {
 +                return true;
 +            }
 +        }
 +        for (String key : SERVER_CREDENTIAL_FILES) {
-+            if (present(props, key)) {
++            if (present(anyCase, key)) {
 +                return true;
 +            }
 +        }
@@ -197,7 +281,7 @@ index 00000000..3208c809
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 86f8ee29..8506caae 100644
+index 86f8ee290c..197dce2e0e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -24,10 +24,12 @@ import com.starrocks.authorization.ObjectType;
@@ -228,31 +312,30 @@ index 86f8ee29..8506caae 100644
  import java.util.HashSet;
  import java.util.List;
  import java.util.Map;
-@@ -305,6 +309,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -305,6 +309,10 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
      @Override
      public Void visitQueryStatement(QueryStatement statement, ConnectContext context) {
          checkSelectTableAction(context, statement, Lists.newArrayList());
 +        if (statement.hasOutFileClause() && statement.getOutFileClause().getBrokerDesc() != null) {
 +            ServerStorageIdentityCheck.check(context, "SELECT INTO OUTFILE",
-+                    List.of(statement.getOutFileClause().getFilePath()),
-+                    statement.getOutFileClause().getBrokerDesc().getProperties());
++                    List.of(statement.getOutFileClause().getFilePath()), statement.getOutFileClause().getBrokerDesc());
 +        }
  
          List<HintNode> hintNodes = null;
          if (statement.getQueryRelation() instanceof SelectRelation) {
-@@ -670,6 +679,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -670,6 +678,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitLoadStatement(LoadStmt statement, ConnectContext context) {
 +        if (statement.getBrokerDesc() != null) {
 +            List<String> paths = new ArrayList<>();
 +            statement.getDataDescriptions().forEach(d -> paths.addAll(d.getFilePaths()));
-+            ServerStorageIdentityCheck.check(context, "BROKER LOAD", paths, statement.getBrokerDesc().getProperties());
++            ServerStorageIdentityCheck.check(context, "BROKER LOAD", paths, statement.getBrokerDesc());
 +        }
          // check resource privilege
          if (null != statement.getResourceDesc()) {
              String resourceName = statement.getResourceDesc().getName();
-@@ -2045,6 +2059,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2045,6 +2058,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitCreateTableStatement(CreateTableStmt statement, ConnectContext context) {
@@ -265,18 +348,58 @@ index 86f8ee29..8506caae 100644
          String catalog = statement.getCatalogName();
          if (catalog == null) {
              catalog = context.getCurrentCatalog();
-@@ -2771,6 +2791,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2771,6 +2790,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
                      context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
                      PrivilegeType.EXPORT.name(), ObjectType.TABLE.name(), statement.getTableName());
          }
 +        ServerStorageIdentityCheck.check(context, "EXPORT",
 +                statement.getPath() == null ? List.of() : List.of(statement.getPath()),
-+                statement.getBrokerDesc() == null ? Map.of() : statement.getBrokerDesc().getProperties());
++                statement.getBrokerDesc());
          return null;
      }
  
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
+index 1bb39371b1..5b5e32227e 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
+@@ -852,7 +852,7 @@ public class InsertAnalyzer {
+ 
+     private static Table getTargetTable(InsertStmt insertStmt, ConnectContext session) {
+         if (insertStmt.useTableFunctionAsTargetTable()) {
+-            FilesFunctionPrivilege.check(session);
++            FilesFunctionPrivilege.check(session, insertStmt.getTableFunctionProperties());
+             return insertStmt.makeTableFunctionTable(session.getSessionVariable());
+         } else if (insertStmt.useBlackHoleTableAsTargetTable()) {
+             return insertStmt.makeBlackHoleTable();
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
+index 64c2046702..fc32711094 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
+@@ -2906,7 +2906,7 @@ public class QueryAnalyzer {
+     }
+ 
+     private Table resolveTableFunctionTable(Map<String, String> properties, Consumer<TableFunctionTable> pushDownSchemaFunc) {
+-        FilesFunctionPrivilege.check(session);
++        FilesFunctionPrivilege.check(session, properties);
+         try {
+             return new TableFunctionTable(properties, pushDownSchemaFunc);
+         } catch (DdlException e) {
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
+index e2b4070649..45e33709dc 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
+@@ -374,8 +374,8 @@ public class ShowStmtAnalyzer {
+         }
+ 
+         private void descTableFunctionTable(DescribeStmt node, ConnectContext context) {
+-            FilesFunctionPrivilege.check(context);
+             Map<String, String> tfProps = node.getTableFunctionProperties();
++            FilesFunctionPrivilege.check(context, tfProps);
+             if (tfProps.containsKey(TableFunctionTable.PROPERTY_SCHEMA)) {
+                 throw new SemanticException(
+                         "'schema' is not supported in DESC FILES; remove it and rely on schema inference");
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
-index b87af591..cb303703 100644
+index b87af5915c..cb3037039e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 @@ -187,6 +187,10 @@ public class OutFileClause implements ParseNode {
@@ -290,12 +413,66 @@ index b87af591..cb303703 100644
      public BrokerDesc getBrokerDesc() {
          return brokerDesc;
      }
+diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
+index b21cf65642..e3a251e04b 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
+@@ -31,12 +31,19 @@ import org.mockito.MockedStatic;
+ import org.mockito.Mockito;
+ 
+ /**
+- * Every use of FILES() needs the OPERATE privilege on SYSTEM: it reads and writes object storage with no table
+- * privilege, mask or row filter, and with an instance profile it uses the BE's own cloud identity.
++ * FILES() reads and writes object storage with no table privilege, mask or row filter. Without credentials of the
++ * user's own, or with a cluster-identity switch, it runs with the cluster's identity, and needs the OPERATE
++ * privilege on SYSTEM; with the user's own keys it needs none, as BROKER LOAD, EXPORT and OUTFILE.
+  */
+ public class FilesFunctionPrivilegeTest {
+     private static final String FILES = "FILES('path' = 's3://bucket/data/*', 'format' = 'parquet', " +
+             "'aws.s3.use_instance_profile' = 'true', 'aws.s3.region' = 'us-east-1')";
++    private static final String OWN_KEYS = "FILES('path' = 's3://bucket/data/*', 'format' = 'parquet', " +
++            "'aws.s3.access_key' = 'ak', 'aws.s3.secret_key' = 'sk', 'aws.s3.region' = 'us-east-1')";
++    private static final String NO_KEYS = "FILES('path' = 's3://bucket/data/*', 'format' = 'parquet', " +
++            "'aws.s3.region' = 'us-east-1')";
++    private static final String HDFS = "FILES('path' = 'hdfs://nn:8020/data/*', 'format' = 'parquet', " +
++            "'username' = 'u', 'password' = 'p')";
+     private static ConnectContext connectContext;
+ 
+     @BeforeAll
+@@ -75,6 +82,9 @@ public class FilesFunctionPrivilegeTest {
+             "INSERT INTO db_files.t SELECT * FROM " + FILES,
+             "INSERT INTO " + FILES + " SELECT * FROM db_files.t",
+             "DESC " + FILES,
++            "SELECT * FROM " + NO_KEYS,
++            "INSERT INTO " + NO_KEYS + " SELECT * FROM db_files.t",
++            "SELECT * FROM " + HDFS,
+     })
+     public void aUserWithoutOperateIsRefused(String sql) {
+         Throwable t = analyze(sql, false);
+@@ -94,4 +104,17 @@ public class FilesFunctionPrivilegeTest {
+ 
+         Assertions.assertFalse(refusedForFiles(t), String.valueOf(t));
+     }
++
++    @ParameterizedTest
++    @ValueSource(strings = {
++            "SELECT * FROM " + OWN_KEYS,
++            "INSERT INTO db_files.t SELECT * FROM " + OWN_KEYS,
++            "INSERT INTO " + OWN_KEYS + " SELECT * FROM db_files.t",
++            "DESC " + OWN_KEYS,
++    })
++    public void ownCredentialsNeedNoOperate(String sql) {
++        Throwable t = analyze(sql, false);
++
++        Assertions.assertFalse(refusedForFiles(t), String.valueOf(t));
++    }
+ }
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 new file mode 100644
-index 00000000..5ddd6efb
+index 0000000000..0fd86bb283
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,210 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -362,11 +539,21 @@ index 00000000..5ddd6efb
 +    @Test
 +    public void anAccessKeyPairForTheStoreIsTheUsersOwn() {
 +        Assertions.assertFalse(server("s3://b/p", Map.of("aws.s3.access_key", "ak", "aws.s3.secret_key", "sk")));
-+        Assertions.assertFalse(server("S3A://b/p", Map.of("AWS.S3.ACCESS_KEY", "ak", "aws.s3.secret_key", "sk")));
++        Assertions.assertFalse(server("S3A://b/p", Map.of("aws.s3.access_key", "ak", "aws.s3.secret_key", "sk")));
 +        Assertions.assertFalse(server("oss://b/p", Map.of("aliyun.oss.access_key", "ak", "aliyun.oss.secret_key", "sk")));
 +        Assertions.assertFalse(server("abfss://c@a.dfs.core.windows.net/p", Map.of("azure.adls2.sas_token", "t")));
 +        Assertions.assertFalse(server("gs://b/p", Map.of("gcp.gcs.service_account_private_key", "k",
 +                "gcp.gcs.service_account_private_key_id", "i", "gcp.gcs.service_account_email", "e")));
++    }
++
++    /** The S3 client reads aws.s3.access_key as written: AWS.S3.ACCESS_KEY leaves it on the cluster's identity. */
++    @Test
++    public void keysInAnotherCaseAreNotTheUsersOwn() {
++        Assertions.assertTrue(server("s3://b/p", Map.of("AWS.S3.ACCESS_KEY", "ak", "AWS.S3.SECRET_KEY", "sk")));
++        Assertions.assertTrue(server("s3://b/p", Map.of("aws.s3.access_key", "ak", "Aws.S3.Secret_Key", "sk")));
++        // A switch counts in any case: it can only refuse more.
++        Assertions.assertTrue(server("s3://b/p", Map.of("aws.s3.access_key", "ak", "aws.s3.secret_key", "sk",
++                "AWS.S3.USE_INSTANCE_PROFILE", "true")));
 +    }
 +
 +    @Test
@@ -470,6 +657,23 @@ index 00000000..5ddd6efb
 +        }
 +    }
 +
++    /**
++     * A named broker reads only the fs.* keys and otherwise its own host's credentials: aws.s3.* keys do not make
++     * it run as the user.
++     */
++    @Test
++    public void aNamedBrokerNeedsOperateWhateverTheKeys() {
++        List<String> sqls = List.of(
++                String.format(LOAD, "d", KEYS).replace("WITH BROKER (", "WITH BROKER 'b1' ("),
++                String.format(EXPORT, KEYS).replace("WITH BROKER (", "WITH BROKER 'b1' ("),
++                String.format(OUTFILE, KEYS + ", 'broker.name' = 'b1'"));
++        for (String sql : sqls) {
++            Throwable t = authorize(sql, false);
++
++            Assertions.assertTrue(refused(t), sql + " -> " + t);
++        }
++    }
++
 +    @Test
 +    public void ownCredentialsNeedNoOperate() {
 +        for (String sql : statements(KEYS, "c")) {
@@ -480,42 +684,55 @@ index 00000000..5ddd6efb
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-index fa5c18a9..0f1c19c5 100644
+index fa5c18a939..e58b369fe6 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-@@ -2308,11 +2308,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -2308,11 +2308,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
              ));
          }
          // create load & check table privilege
-+        // With credentials of its own: without them the load needs OPERATE on SYSTEM (ServerStorageIdentityCheck).
++        // With credentials of its own and no named broker: without them, or through a named broker, the load needs
++        // OPERATE on SYSTEM (ServerStorageIdentityCheck).
          createSql = "LOAD LABEL db1.job_name1" +
 -                "(DATA INFILE('hdfs://test:8080/user/starrocks/data/input/example1.csv') " +
 +                "(DATA INFILE('s3://bucket/user/starrocks/data/input/example1.csv') " +
                  "INTO TABLE tbl1) " +
-                 "WITH BROKER 'my_broker'" +
+-                "WITH BROKER 'my_broker'" +
 -                "('username' = 'test_name','password' = 'pwd') " +
++                "WITH BROKER" +
 +                "('aws.s3.access_key' = 'ak','aws.s3.secret_key' = 'sk') " +
                  "PROPERTIES ('timeout' = '3600');";
          verifyGrantRevoke(
                  createSql,
-@@ -2425,9 +2426,10 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -2425,9 +2427,11 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
      public void testExportStmt() throws Exception {
  
          mockBroker();
-+        // With credentials of its own: without them the export needs OPERATE on SYSTEM (ServerStorageIdentityCheck).
++        // With credentials of its own and no named broker: without them, or through a named broker, the export needs
++        // OPERATE on SYSTEM (ServerStorageIdentityCheck).
          String createExportSql = "EXPORT TABLE db1.tbl1 " +
 -                "TO 'hdfs://hdfs_host:port/a/b/c/' " +
 -                "WITH BROKER 'broker0'";
 +                "TO 's3://bucket/a/b/c/' " +
-+                "WITH BROKER 'broker0' ('aws.s3.access_key' = 'ak', 'aws.s3.secret_key' = 'sk')";
++                "WITH BROKER ('aws.s3.access_key' = 'ak', 'aws.s3.secret_key' = 'sk')";
          String expectError =
                  "Access denied; you need (at least one of) the EXPORT privilege(s) on TABLE tbl1 for this operation";
          verifyGrantRevoke(
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index b9cf5751..1046492c 100644
+index b9cf57518a..5ff74c88eb 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -284,6 +284,10 @@ public enum ErrorCode {
+@@ -276,14 +276,18 @@ public enum ErrorCode {
+             "Access denied; metadata table %s is not available because a row access or column masking " +
+                     "policy applies to table %s for this user"),
+     ERR_ACCESS_DENIED_FILES_FUNCTION(5211, new byte[] {'4', '2', '0', '0', '0'},
+-            "Access denied; FILES() reads and writes object storage without any table privilege, so it needs " +
+-                    "the OPERATE privilege on SYSTEM"),
++            "Access denied; FILES() names no credentials of its own for its storage, so it would run with the " +
++                    "cluster's own identity, without any table privilege; that needs the OPERATE privilege on SYSTEM"),
+     ERR_ACCESS_DENIED_MV_UNDER_POLICY(5212, new byte[] {'4', '2', '0', '0', '0'},
+             "Access denied; materialized view %s cannot read table %s: a row access or column masking policy " +
+                     "applies to that table for user %s, and a materialized view stores data without the policy"),
      ERR_ACCESS_DENIED_EXPLAIN_COSTS_UNDER_POLICY(5213, new byte[] {'4', '2', '0', '0', '0'},
              "Access denied; EXPLAIN COSTS shows the column statistics of the whole table %s, and a row access or " +
                      "column masking policy applies to that table for this user"),

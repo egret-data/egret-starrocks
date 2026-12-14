@@ -136,6 +136,7 @@ CREATE DATABASE demo;
 CREATE TABLE demo.customers (id BIGINT, phone VARCHAR(64), grade VARCHAR(16))
     DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
 INSERT INTO demo.customers VALUES (1, '010-1111-2222', 'A'), (2, '010-3333-4444', 'A'), (3, '010-5555-6666', 'B');
+CREATE MATERIALIZED VIEW demo.customers_by_grade AS SELECT grade, count(id) FROM demo.customers GROUP BY grade;
 CREATE EXTERNAL CATALOG ice PROPERTIES (
     "type" = "iceberg", "iceberg.catalog.type" = "rest", "iceberg.catalog.uri" = "http://iceberg-rest:8181",
     "aws.s3.endpoint" = "http://s3:9000", "aws.s3.enable_path_style_access" = "true",
@@ -151,7 +152,7 @@ CREATE USER tina IDENTIFIED BY 'tinapw';
 CREATE USER merle IDENTIFIED BY 'merlepw';
 CREATE USER seeder IDENTIFIED BY 'seederpw';
 EOF
-    # root's row filter on orders (policies.py) refuses the eu rows (patch 0014): seeder has no policy on it.
+    # root's row filter on orders (policies.py) refuses the eu rows (patch 0013): seeder has no policy on it.
     docker exec -i "$NAME-sr" mysql -h127.0.0.1 -P9030 -useeder -pseederpw <<'EOF'
 INSERT INTO ice.sales.orders VALUES (1, 'us', 'a@x.io'), (2, 'eu', 'b@x.io'), (3, 'us', 'c@x.io'), (4, 'eu', 'd@x.io');
 EOF

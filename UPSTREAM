@@ -5,7 +5,7 @@ UPSTREAM_COMMIT=b7e1090131486a7baf28a23699c3fb0511a92d22
 # 4.1.6 used 4.1).
 JAR_SUFFIX=main
 # Patch level of this fork on top of UPSTREAM_TAG; bump on every image change.
-EGRET_PATCH_LEVEL=1
+EGRET_PATCH_LEVEL=2
 # StarRocks AuditLoader plugin (loads fe.audit.log events into a table), built from source at this
 # commit plus patches/auditloader/ and shipped in the FE images at /opt/egret/auditloader.zip.
 AUDITLOADER_URL=https://github.com/StarRocks/fe-plugins-auditloader.git

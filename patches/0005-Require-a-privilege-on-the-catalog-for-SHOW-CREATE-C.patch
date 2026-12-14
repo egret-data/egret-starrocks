@@ -1,7 +1,8 @@
-From 55a7e458d653166d542c0d9bb8c96c957ddb105b Mon Sep 17 00:00:00 2001
+From 251814d2ea5805a0918b2f23e124ab2e1fe597a9 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:54:10 +0700
-Subject: [PATCH] Require a privilege on the catalog for SHOW CREATE CATALOG
+Subject: [PATCH 05/17] Require a privilege on the catalog for SHOW CREATE
+ CATALOG
 
 SHOW CREATE CATALOG had no privilege check: any user who could log in read
 every external catalog's properties (endpoints, warehouse, and the first and
@@ -17,7 +18,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 07d617db..b010a03a 100644
+index 07d617db11..b010a03a38 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -191,6 +191,7 @@ import com.starrocks.sql.ast.ShowColumnStmt;
@@ -56,7 +57,7 @@ index 07d617db..b010a03a 100644
          // `show catalogs` only show catalog that user has any privilege on, we will check it in
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 new file mode 100644
-index 00000000..ff6a1946
+index 0000000000..ff6a1946a7
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ShowCreateCatalogPrivilegeTest.java
 @@ -0,0 +1,80 @@

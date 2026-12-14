@@ -1,0 +1,221 @@
+From b7c6837fff451863a7d37e342b27393875fbbe26 Mon Sep 17 00:00:00 2001
+From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
+Date: Mon, 14 Dec 2026 19:23:12 +0700
+Subject: [PATCH 16/17] Refuse EXPORT and [_SYNC_MV_] reads of a table under a
+ row access or masking policy
+
+Two reads of a table's rows bypassed the user's row filters and masks.
+An EXPORT job copies the table's tablets as they are stored, with no
+query to rewrite: a user under a row filter who holds EXPORT exported
+every row in the clear. A [_SYNC_MV_] read scans a synchronous
+materialized view's index, which holds the base table's rows, and the
+policy rewrite skips it (SecurityPolicyRewriteRule.buildView): a user
+under a policy on the base table read what any synchronous materialized
+view of it stores. Both are now refused when a row access policy, or a
+column masking policy on any column, applies to the user on the table
+(error 5217, ERR_ACCESS_DENIED_READ_WITHOUT_POLICY). Statements the FE
+runs itself are not marked for the policy rewrite and not refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../sql/analyzer/AuthorizerStmtVisitor.java   |   9 ++
+ .../starrocks/sql/analyzer/QueryAnalyzer.java |  10 ++
+ .../authorization/ReadWithoutPolicyTest.java  | 109 ++++++++++++++++++
+ .../java/com/starrocks/common/ErrorCode.java  |   3 +
+ 4 files changed, 131 insertions(+)
+ create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
+index bf2eaf814b..9b25f25803 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
+@@ -42,6 +42,7 @@ import com.starrocks.catalog.UserIdentity;
+ import com.starrocks.common.DdlException;
+ import com.starrocks.common.ErrorCode;
+ import com.starrocks.common.ErrorReport;
++import com.starrocks.common.ErrorReportException;
+ import com.starrocks.common.MetaNotFoundException;
+ import com.starrocks.common.util.ProfileManager;
+ import com.starrocks.common.util.PropertyAnalyzer;
+@@ -2786,6 +2787,14 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+             TableName tableName = new TableName(tableRef.getCatalogName(), tableRef.getDbName(),
+                     tableRef.getTableName(), tableRef.getPos());
+             Authorizer.checkTableAction(context, tableName, PrivilegeType.EXPORT);
++            // An export job copies the table's tablets as they are stored: no query, so no row filter and no mask.
++            TableName qualified = new TableName(
++                    tableName.getCatalog() == null ? context.getCurrentCatalog() : tableName.getCatalog(),
++                    tableName.getDb() == null ? context.getDatabase() : tableName.getDb(), tableName.getTbl());
++            if (ColumnPrivilege.isRestrictedByPolicy(context, qualified)) {
++                throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_READ_WITHOUT_POLICY, "EXPORT",
++                        qualified.toString());
++            }
+         } catch (AccessDeniedException e) {
+             AccessDeniedException.reportAccessDenied(
+                     statement.getCatalogName(),
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
+index fc32711094..bc5c1478e1 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
+@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.Lists;
+ import com.google.common.collect.Sets;
++import com.starrocks.authorization.ColumnPrivilege;
+ import com.starrocks.authorization.FilesFunctionPrivilege;
+ import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+@@ -44,6 +45,7 @@ import com.starrocks.common.Config;
+ import com.starrocks.common.DdlException;
+ import com.starrocks.common.ErrorCode;
+ import com.starrocks.common.ErrorReport;
++import com.starrocks.common.ErrorReportException;
+ import com.starrocks.common.Pair;
+ import com.starrocks.common.profile.Timer;
+ import com.starrocks.common.profile.Tracers;
+@@ -2830,6 +2832,14 @@ public class QueryAnalyzer {
+                         Table mvTable = materializedIndex.first;
+                         Preconditions.checkState(mvTable != null);
+                         Preconditions.checkState(mvTable instanceof OlapTable);
++                        // The index holds the base table's rows, and a policy rewrite does not apply to it
++                        // (SecurityPolicyRewriteRule.buildView): the base table's policies cannot be applied here.
++                        TableName baseTableName = new TableName(catalogName, dbName, mvTable.getName());
++                        if (tableRelation.isNeedRewrittenByPolicy()
++                                && ColumnPrivilege.isRestrictedByPolicy(session, baseTableName)) {
++                            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_READ_WITHOUT_POLICY,
++                                    "a [_SYNC_MV_] read of " + tbName, baseTableName.toString());
++                        }
+                         // Add read lock to avoid concurrent problems.
+                         OlapTable mvOlapTable = new OlapTable(mvTable.getType());
+                         // Known: PlannerMetaLocker does not collect a [_SYNC_MV_] relation, so this copies the
+diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
+new file mode 100644
+index 0000000000..772138df74
+--- /dev/null
++++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
+@@ -0,0 +1,109 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.authorization;
++
++import com.starrocks.catalog.TableName;
++import com.starrocks.common.ErrorCode;
++import com.starrocks.common.ErrorReportException;
++import com.starrocks.qe.ConnectContext;
++import com.starrocks.sql.analyzer.Analyzer;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.parser.SqlParser;
++import com.starrocks.utframe.StarRocksAssert;
++import com.starrocks.utframe.UtFrameUtils;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
++
++/**
++ * Two reads of a table's rows that a policy rewrite does not reach: an EXPORT job copies its tablets as stored,
++ * and a [_SYNC_MV_] read scans a synchronous materialized view's index, which holds the base table's rows. A user
++ * under a row access or column masking policy on the table is refused both (error 5217).
++ */
++public class ReadWithoutPolicyTest {
++    private static ConnectContext connectContext;
++
++    @BeforeAll
++    public static void beforeClass() throws Exception {
++        UtFrameUtils.createMinStarRocksCluster();
++        connectContext = UtFrameUtils.createDefaultCtx();
++        new StarRocksAssert(connectContext).withDatabase("db_rwp").useDatabase("db_rwp")
++                .withTable("CREATE TABLE orders (id BIGINT, region VARCHAR(16), amount BIGINT) DUPLICATE KEY(id) " +
++                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
++                .withMaterializedView("CREATE MATERIALIZED VIEW orders_by_region AS " +
++                        "SELECT region, sum(amount) FROM orders GROUP BY region");
++    }
++
++    private static Expr expr(String sql) {
++        return SqlParser.parseSqlToExpr(sql, connectContext.getSessionVariable().getSqlMode());
++    }
++
++    /**
++     * Analyzes and authorizes `sql` as a client statement (marked for the policy rewrite unless `internal`), with a
++     * row filter on db_rwp.orders when `filtered`; returns what it threw, or null.
++     */
++    private static Throwable run(String sql, boolean filtered, boolean internal) {
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && "orders".equals(t.getTbl()))))
++                    .thenReturn(filtered ? expr("region = 'us'") : null);
++            StatementBase stmt = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
++            if (!internal) {
++                SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
++            }
++            try {
++                Analyzer.analyze(stmt, connectContext);
++                Authorizer.check(stmt, connectContext);
++                return null;
++            } catch (Throwable t) {
++                return t;
++            }
++        }
++    }
++
++    private static boolean refused(Throwable t) {
++        return t instanceof ErrorReportException e && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_READ_WITHOUT_POLICY;
++    }
++
++    @Test
++    public void anExportUnderARowFilterIsRefused() {
++        String export = "EXPORT TABLE db_rwp.orders TO 's3://bucket/export/' WITH BROKER " +
++                "('aws.s3.access_key' = 'ak', 'aws.s3.secret_key' = 'sk', 'aws.s3.region' = 'us-east-1')";
++
++        Throwable underFilter = run(export, true, false);
++        Throwable free = run(export, false, false);
++
++        Assertions.assertTrue(refused(underFilter), String.valueOf(underFilter));
++        Assertions.assertFalse(refused(free), String.valueOf(free));
++    }
++
++    @Test
++    public void aSyncMaterializedViewReadUnderARowFilterIsRefused() {
++        String read = "SELECT * FROM db_rwp.orders_by_region [_SYNC_MV_]";
++
++        Throwable underFilter = run(read, true, false);
++        Throwable free = run(read, false, false);
++        Throwable internal = run(read, true, true);
++
++        Assertions.assertTrue(refused(underFilter), String.valueOf(underFilter));
++        Assertions.assertNull(free);
++        // A statement the FE runs itself is not marked, and not refused.
++        Assertions.assertNull(internal);
++    }
++}
+diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+index 178a272cf6..54eede09a9 100644
+--- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
++++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
+@@ -293,6 +293,9 @@ public enum ErrorCode {
+     ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY(5216, new byte[] {'4', '2', '0', '0', '0'},
+             "Access denied; INSERT is not allowed on table %s: the row access policy on it that applies to this user "
+                     + "cannot be checked on the rows an INSERT writes, as %s"),
++    ERR_ACCESS_DENIED_READ_WITHOUT_POLICY(5217, new byte[] {'4', '2', '0', '0', '0'},
++            "Access denied; %s reads the rows of table %s without the row access and column masking policies " +
++                    "that apply to it for this user"),
+ 
+     /**
+      * 5300 - 5399: Lock and Transaction
+-- 
+2.50.1 (Apple Git-155)
+

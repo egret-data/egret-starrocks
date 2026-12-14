@@ -96,6 +96,9 @@ policy("grant-mallory-mvs", 0, {"catalog": values("default_catalog"), "database"
 policy("grant-mallory-views", 0, {"catalog": values("default_catalog"), "database": values("demo"),
                                   "view": values("*")},
        policyItems=[item(["mallory"], accesses=[{"type": "drop", "isAllowed": True}])])
+# EXPORT (checks.py): mallory may export demo.customers, which her row filter and mask apply to.
+policy("grant-mallory-export", 0, res("default_catalog", "demo", "customers"),
+       policyItems=[item(["mallory"], accesses=[{"type": "export", "isAllowed": True}])])
 policy("mask-phone", 1, res("default_catalog", "demo", "customers", "phone"),
        dataMaskPolicyItems=[item(["bob", "mallory"], dataMaskInfo={"dataMaskType": "MASK_NULL"})])
 policy("mask-email", 1, res("ice", "sales", "orders", "email"),
@@ -119,13 +122,21 @@ policy("filter-m-rf", 2, res("ice", "sales", "m_rf"),
 # The same in default_catalog, on OLAP tables (merge_checks.py): demo.o_pk (primary key) and demo.o_dup (duplicate
 # key) under merle's row filter only, demo.o_mask (primary key) under a mask and the row filter, demo.o_sink with none.
 policy("grant-olap-write", 0, {"catalog": values("default_catalog"), "database": values("demo"),
-                               "table": {"values": ["o_pk", "o_dup", "o_mask", "o_sink"], "isExcludes": False,
+                               "table": {"values": ["o_pk", "o_dup", "o_mask", "o_sink", "o_sub", "o_lam"],
+                                         "isExcludes": False,
                                          "isRecursive": False}},
        policyItems=[item(["merle", "alice"], accesses=[{"type": a, "isAllowed": True}
                                                        for a in ("insert", "update", "delete")])])
 for olap_table in ("o_pk", "o_dup", "o_mask"):
     policy(f"filter-{olap_table}", 2, res("default_catalog", "demo", olap_table),
            rowFilterPolicyItems=[item(["merle"], rowFilterInfo={"filterExpr": "region = 'us'"})])
+# Row filters an INSERT cannot or can check on its own rows (merge_checks.py): demo.o_sub's reads another table,
+# demo.o_regions, so an INSERT is refused (error 5216); demo.o_lam's has a lambda, whose argument is not a column.
+policy("filter-o_sub", 2, res("default_catalog", "demo", "o_sub"),
+       rowFilterPolicyItems=[item(["merle"], rowFilterInfo={
+           "filterExpr": "region IN (SELECT region FROM default_catalog.demo.o_regions)"})])
+policy("filter-o_lam", 2, res("default_catalog", "demo", "o_lam"),
+       rowFilterPolicyItems=[item(["merle"], rowFilterInfo={"filterExpr": "any_match(x -> x = region, ['us'])"})])
 policy("mask-email-o-mask", 1, res("default_catalog", "demo", "o_mask", "email"),
        dataMaskPolicyItems=[item(["merle"], dataMaskInfo={"dataMaskType": "MASK_NULL"})])
 policy("seeder", 0, res("ice", "sales", "orders"),

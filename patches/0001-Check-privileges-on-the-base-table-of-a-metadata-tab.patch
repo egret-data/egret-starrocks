@@ -1,7 +1,7 @@
-From 79bdf937ef75fa29af8209ffa09a6721f3d50da0 Mon Sep 17 00:00:00 2001
+From b84a43490f077d9f9d961a537ad69d3d6b08a09e Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 15:21:53 +0700
-Subject: [PATCH] Check privileges on the base table of a metadata table
+Subject: [PATCH 01/17] Check privileges on the base table of a metadata table
 
 ColumnPrivilege.check skipped every MetadataTable, so a user refused SELECT
 on an Iceberg table could read t$files, t$entries, t$manifests, t$partitions
@@ -12,7 +12,12 @@ columns and of filtered rows the same way.
 
 Reading a metadata table now requires table-level SELECT on its base table
 and is refused when a row access or column masking policy on the base table
-applies to the user. Metadata collect jobs, which run as root on behalf of an
+applies to the user, unless it holds nothing of the base table's rows:
+history, refs, metadata_log_entries and properties (snapshot ids and times,
+branch and tag names, metadata file locations, table properties) stay
+readable, as a time travel needs them to find a snapshot. Every other type,
+snapshots included (a snapshot's summary counts records and can list
+partition values) and any type added later, is refused. Metadata collect jobs, which run as root on behalf of an
 already-checked query, are not checked.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -20,14 +25,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../catalog/iceberg/iceberg_meta_table.md     |   6 +
  .../catalog/iceberg/iceberg_meta_table.md     |   6 +
  .../catalog/iceberg/iceberg_meta_table.md     |   6 +
- .../authorization/ColumnPrivilege.java        |  66 +++++-
- .../ColumnPrivilegeMetadataTableTest.java     | 215 ++++++++++++++++++
+ .../authorization/ColumnPrivilege.java        |  78 +++++-
+ .../ColumnPrivilegeMetadataTableTest.java     | 252 ++++++++++++++++++
  .../java/com/starrocks/common/ErrorCode.java  |   3 +
- 6 files changed, 301 insertions(+), 1 deletion(-)
+ 6 files changed, 350 insertions(+), 1 deletion(-)
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
 
 diff --git a/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
-index 8ff77673..d32eed86 100644
+index 8ff77673a1..d32eed86c9 100644
 --- a/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/en/data_source/catalog/iceberg/iceberg_meta_table.md
 @@ -30,6 +30,12 @@ Currently, StarRocks supports the following Iceberg metadata tables:
@@ -44,7 +49,7 @@ index 8ff77673..d32eed86 100644
  
  From v4.1 onwards, for Iceberg v3 tables (format-version = 3), StarRocks supports querying the following Row Lineage metadata columns:
 diff --git a/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
-index 3b998822..44a6d1c1 100644
+index 3b99882233..44a6d1c18a 100644
 --- a/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/ja/data_source/catalog/iceberg/iceberg_meta_table.md
 @@ -30,6 +30,12 @@ description: "StarRocks v3.4.1 以降で Iceberg テーブルのメタデータ
@@ -61,7 +66,7 @@ index 3b998822..44a6d1c1 100644
  
  バージョン v4.1 以降、Iceberg v3 テーブル（format-version = 3）の場合、StarRocks は以下の Row Lineage メタデータ列のクエリをサポートしています：
 diff --git a/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md b/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
-index ace5b826..ae16ac02 100644
+index ace5b82684..ae16ac02f6 100644
 --- a/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
 +++ b/docs/zh/data_source/catalog/iceberg/iceberg_meta_table.md
 @@ -30,6 +30,12 @@ description: "Iceberg 元数据表提供 Iceberg 表的变更历史、快照和
@@ -78,22 +83,23 @@ index ace5b826..ae16ac02 100644
  
  从 v4.1 开始，对于 Iceberg v3 表（format-version = 3），StarRocks 支持查询以下行血缘（Row Lineage）相关的元数据列：
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index e732bd7d..1d2a7c5f 100644
+index e732bd7da5..d7626096dd 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-@@ -21,8 +21,11 @@ import com.starrocks.catalog.Table;
+@@ -21,8 +21,12 @@ import com.starrocks.catalog.Table;
  import com.starrocks.catalog.TableName;
  import com.starrocks.catalog.View;
  import com.starrocks.catalog.system.SystemTable;
 +import com.starrocks.common.ErrorCode;
 +import com.starrocks.common.ErrorReportException;
  import com.starrocks.connector.metadata.MetadataTable;
++import com.starrocks.connector.metadata.MetadataTableType;
  import com.starrocks.qe.ConnectContext;
 +import com.starrocks.server.GlobalStateMgr;
  import com.starrocks.sql.analyzer.Analyzer;
  import com.starrocks.sql.analyzer.Authorizer;
  import com.starrocks.sql.ast.AstTraverser;
-@@ -33,6 +36,7 @@ import com.starrocks.sql.ast.QueryStatement;
+@@ -33,6 +37,7 @@ import com.starrocks.sql.ast.QueryStatement;
  import com.starrocks.sql.ast.TableRelation;
  import com.starrocks.sql.ast.UpdateStmt;
  import com.starrocks.sql.ast.ViewRelation;
@@ -101,7 +107,7 @@ index e732bd7d..1d2a7c5f 100644
  import com.starrocks.sql.optimizer.OptExpression;
  import com.starrocks.sql.optimizer.OptExpressionVisitor;
  import com.starrocks.sql.optimizer.Optimizer;
-@@ -73,7 +77,12 @@ public class ColumnPrivilege {
+@@ -73,7 +78,12 @@ public class ColumnPrivilege {
              TableName tableName = entry.getKey();
              Table table = entry.getValue();
  
@@ -115,7 +121,7 @@ index e732bd7d..1d2a7c5f 100644
                  continue;
              }
  
-@@ -129,6 +138,7 @@ public class ColumnPrivilege {
+@@ -129,6 +139,7 @@ public class ColumnPrivilege {
              TableName tableName = entry.getKey();
              Table table = entry.getValue();
  
@@ -123,7 +129,7 @@ index e732bd7d..1d2a7c5f 100644
              if (excludeTables.contains(tableName) || table instanceof MetadataTable) {
                  continue;
              }
-@@ -187,6 +197,60 @@ public class ColumnPrivilege {
+@@ -187,6 +198,71 @@ public class ColumnPrivilege {
          }
      }
  
@@ -135,7 +141,9 @@ index e732bd7d..1d2a7c5f 100644
 +     *
 +     * <p>It is also refused to a user whom a row access policy or a column masking policy on {@code t} applies
 +     * to: neither policy can be applied to file-level statistics, so the metadata table would show such a user
-+     * the bounds of masked columns and of the rows the filter removes.
++     * the bounds of masked columns and of the rows the filter removes. The few metadata tables that hold no value,
++     * statistic or count of t's rows ({@link #CARRIES_NO_ROW_DATA}) stay readable to such a user, as a time travel
++     * needs them to find a snapshot; any other type, a new one included, is refused.
 +     */
 +    public static void checkMetadataTablePrivilege(ConnectContext context, TableName tableName, MetadataTable table) {
 +        // A metadata collect job (MetadataCollectJob) reads t$logical_iceberg_metadata as root on behalf of a
@@ -158,11 +166,20 @@ index e732bd7d..1d2a7c5f 100644
 +                    PrivilegeType.SELECT.name(), ObjectType.TABLE.name(), baseTableName.getTbl());
 +        }
 +
-+        if (isRestrictedByPolicy(context, baseTableName)) {
++        if (!CARRIES_NO_ROW_DATA.contains(table.getMetadataTableType())
++                && isRestrictedByPolicy(context, baseTableName)) {
 +            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_METADATA_TABLE_UNDER_POLICY,
 +                    tableName.getTbl(), baseTableName.getTbl());
 +        }
 +    }
++
++    /**
++     * Metadata tables that hold nothing of the base table's rows: snapshot ids and times (history), branch and tag
++     * names (refs), metadata file locations (metadata_log_entries) and table properties. Not snapshots: a snapshot's
++     * summary counts the records and files it adds and deletes, and can list partition values.
++     */
++    static final Set<MetadataTableType> CARRIES_NO_ROW_DATA = Set.of(MetadataTableType.HISTORY,
++            MetadataTableType.REFS, MetadataTableType.METADATA_LOG_ENTRIES, MetadataTableType.PROPERTIES);
 +
 +    private static boolean isRestrictedByPolicy(ConnectContext context, TableName baseTableName) {
 +        if (Authorizer.getRowAccessPolicy(context, baseTableName) != null) {
@@ -186,10 +203,10 @@ index e732bd7d..1d2a7c5f 100644
       * For a security view, the user must have SELECT privilege on the view itself AND
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
 new file mode 100644
-index 00000000..54320520
+index 0000000000..d30a66e90e
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegeMetadataTableTest.java
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,252 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -213,7 +230,12 @@ index 00000000..54320520
 +import com.starrocks.common.ErrorCode;
 +import com.starrocks.common.ErrorReportException;
 +import com.starrocks.connector.metadata.MetadataTable;
++import com.starrocks.connector.metadata.MetadataTableType;
++import com.starrocks.connector.metadata.iceberg.IcebergHistoryTable;
++import com.starrocks.connector.metadata.iceberg.IcebergMetadataLogEntriesTable;
++import com.starrocks.connector.metadata.iceberg.IcebergPropertiesTable;
 +import com.starrocks.connector.metadata.iceberg.IcebergRefsTable;
++import com.starrocks.connector.metadata.iceberg.IcebergSnapshotsTable;
 +import com.starrocks.qe.ConnectContext;
 +import com.starrocks.sql.analyzer.Analyzer;
 +import com.starrocks.sql.analyzer.Authorizer;
@@ -236,6 +258,7 @@ index 00000000..54320520
 +import java.util.Collections;
 +import java.util.List;
 +import java.util.Map;
++import java.util.Set;
 +
 +/**
 + * A metadata table (t$files, t$partitions, ...) exposes column bounds and partition values of its base table t,
@@ -310,11 +333,11 @@ index 00000000..54320520
 +    }
 +
 +    private static MetadataTable metadataTableOfT1() {
-+        return IcebergRefsTable.create(CATALOG, "db", "t1");
++        return IcebergSnapshotsTable.create(CATALOG, "db", "t1");
 +    }
 +
 +    private static TableName metadataTableName() {
-+        return new TableName(CATALOG, "db", "t1$refs");
++        return new TableName(CATALOG, "db", "t1$snapshots");
 +    }
 +
 +    private static ErrorCode errorCodeOf(Runnable check) {
@@ -404,9 +427,40 @@ index 00000000..54320520
 +        Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_FOR_EXTERNAL_ACCESS_CONTROLLER, code);
 +        Assertions.assertTrue(controller.selectChecked.contains(new TableName(CATALOG, "db", "t1")));
 +    }
++
++    /**
++     * history, refs, metadata_log_entries and properties hold nothing of t1's rows, and a time travel needs them to
++     * find a snapshot: they stay readable under a policy. They still need SELECT on t1.
++     */
++    @Test
++    public void testTablesWithoutRowDataStayReadableUnderAPolicy() {
++        controller.rowAccessPolicy = new BoolLiteral(false);
++        controller.maskingPolicy = Map.of("email", new NullLiteral());
++        List<MetadataTable> tables = List.of(IcebergHistoryTable.create(CATALOG, "db", "t1"),
++                IcebergRefsTable.create(CATALOG, "db", "t1"), IcebergMetadataLogEntriesTable.create(CATALOG, "db", "t1"),
++                IcebergPropertiesTable.create(CATALOG, "db", "t1"));
++
++        for (MetadataTable table : tables) {
++            TableName name = new TableName(CATALOG, "db", "t1$" + table.getMetadataTableType().name().toLowerCase());
++            Assertions.assertDoesNotThrow(() -> ColumnPrivilege.checkMetadataTablePrivilege(ctx, name, table),
++                    name.getTbl());
++        }
++        Assertions.assertEquals(tables.size(), controller.selectChecked.size());
++
++        controller.allowSelect = false;
++        Assertions.assertThrows(ErrorReportException.class, () -> ColumnPrivilege.checkMetadataTablePrivilege(ctx,
++                new TableName(CATALOG, "db", "t1$history"), IcebergHistoryTable.create(CATALOG, "db", "t1")));
++    }
++
++    /** Every other type is refused under a policy, a type added later included. */
++    @Test
++    public void testOnlyTheTablesWithoutRowDataAreAllowedUnderAPolicy() {
++        Assertions.assertEquals(Set.of(MetadataTableType.HISTORY, MetadataTableType.REFS,
++                MetadataTableType.METADATA_LOG_ENTRIES, MetadataTableType.PROPERTIES), ColumnPrivilege.CARRIES_NO_ROW_DATA);
++    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 35db520b..77e8525e 100644
+index 35db520bd3..77e8525e14 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -272,6 +272,9 @@ public enum ErrorCode {

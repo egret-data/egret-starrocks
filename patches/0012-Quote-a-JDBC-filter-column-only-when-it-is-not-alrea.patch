@@ -1,7 +1,8 @@
-From 9572c76bfa78ec68dcfd29a1d35fb8dc51a9a553 Mon Sep 17 00:00:00 2001
+From da580fa535d055a2fd334775518bca16c9ea4ef1 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Fri, 4 Dec 2026 09:37:14 +0700
-Subject: [PATCH] Quote a JDBC filter column only when it is not already quoted
+Subject: [PATCH 12/17] Quote a JDBC filter column only when it is not already
+ quoted
 
 PostgresSchemaResolver stores a column whose name is not all lower case
 under its quoted name ("TradingDate"). createJDBCTableColumns() keeps such
@@ -21,7 +22,7 @@ queries on existing catalogs that name `"Col"` keep working. MySQL
  2 files changed, 97 insertions(+), 8 deletions(-)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java b/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
-index 4e0dee05..b537a2c3 100644
+index 4e0dee05d6..b537a2c36f 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/planner/JDBCScanNode.java
 @@ -140,6 +140,18 @@ public class JDBCScanNode extends ScanNode {
@@ -68,7 +69,7 @@ index 4e0dee05..b537a2c3 100644
          }
  
 diff --git a/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java b/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
-index 9781e50a..dc0842e0 100644
+index 9781e50a08..dc0842e038 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/planner/MySqlAndJDBCScanNodeTest.java
 @@ -26,6 +26,7 @@ import com.starrocks.sql.ast.expression.BinaryType;

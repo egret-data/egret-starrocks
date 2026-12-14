@@ -1,7 +1,7 @@
-From 310fb8fa9f4b8de2284086736c73d2cd49522012 Mon Sep 17 00:00:00 2001
+From bff62892c93d3ead7c3dbdf6b667fc5b5a380048 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:54:10 +0700
-Subject: [PATCH] Require OPERATE on SYSTEM for FILES()
+Subject: [PATCH 06/17] Require OPERATE on SYSTEM for FILES()
 
 FILES() had no privilege of its own (upstream #79980, #80233): any user who
 could log in read and wrote object storage through it, with no table
@@ -27,7 +27,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 new file mode 100644
-index 00000000..39c0337c
+index 0000000000..39c0337c4a
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 @@ -0,0 +1,43 @@
@@ -75,7 +75,7 @@ index 00000000..39c0337c
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
-index 4e327782..1bb39371 100644
+index 4e3277829e..1bb39371b1 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
 @@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
@@ -95,7 +95,7 @@ index 4e327782..1bb39371 100644
          } else if (insertStmt.useBlackHoleTableAsTargetTable()) {
              return insertStmt.makeBlackHoleTable();
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index 5ca8f408..1a2067eb 100644
+index cd6b5ef880..64c2046702 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 @@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
@@ -115,7 +115,7 @@ index 5ca8f408..1a2067eb 100644
              return new TableFunctionTable(properties, pushDownSchemaFunc);
          } catch (DdlException e) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
-index 83d1dbb5..e2b40706 100644
+index 83d1dbb546..e2b4070649 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 @@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
@@ -136,7 +136,7 @@ index 83d1dbb5..e2b40706 100644
                  throw new SemanticException(
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 new file mode 100644
-index 00000000..b21cf656
+index 0000000000..b21cf65642
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 @@ -0,0 +1,97 @@
@@ -238,7 +238,7 @@ index 00000000..b21cf656
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-index 9b703ef7..fa5c18a9 100644
+index 9b703ef78a..fa5c18a939 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 @@ -3607,6 +3607,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
@@ -263,7 +263,7 @@ index 9b703ef7..fa5c18a9 100644
          // test show pipes
          ShowResultSet res =
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 77e8525e..339c1523 100644
+index 77e8525e14..339c1523b0 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -275,6 +275,9 @@ public enum ErrorCode {

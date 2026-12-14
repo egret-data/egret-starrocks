@@ -13,9 +13,11 @@ check sees what the statement wrote, not what the writer may read.
   m_tgt into a column, change or remove a row the filter hides, or act differently on a hidden row or a masked
   value (an oracle: its effect tells the hidden value). Patch 0013 applies Trino's rules (error 5215): a column
   mask on the target refuses MERGE, UPDATE and DELETE, a row filter refuses MERGE and UPDATE, and a DELETE under
-  a row filter only (m_rf) runs and removes only the rows the user may see. Patch 0014 does the same for INSERT:
-  a mask on the target refuses it, and under a row filter every row it writes must pass the filter, or the
-  statement fails and writes nothing; INSERT OVERWRITE, which may remove rows the user may not see, is refused.
+  a row filter only (m_rf) runs and removes only the rows the user may see. For INSERT: a mask on the target
+  refuses it, and under a row filter every row it writes must pass the filter, or the statement fails and writes
+  nothing; INSERT OVERWRITE, which may remove rows the user may not see, is refused. A filter the INSERT's rows
+  cannot answer before they are stored (one that reads another table) refuses the INSERT (error 5216); a lambda in
+  a filter keeps its own argument.
 - default_catalog: the same on OLAP tables (demo.o_*). A DELETE on a duplicate key table deletes by condition, an
   INSERT into a primary key table replaces the row with the same key: both are refused under a row filter, as
   they could change rows the user may not see.
@@ -83,7 +85,18 @@ def failed_on_row_filter(rows):
 
 
 OLAP_KEYS = {"o_pk": "PRIMARY KEY(id)", "o_dup": "DUPLICATE KEY(id)", "o_mask": "PRIMARY KEY(id)",
-             "o_sink": "PRIMARY KEY(id)"}
+             "o_sink": "PRIMARY KEY(id)", "o_sub": "DUPLICATE KEY(id)", "o_lam": "DUPLICATE KEY(id)"}
+
+
+def regions(then):
+    """demo.o_regions, which merle's row filter on o_sub reads: the regions merle may see. Then run `then`."""
+    for stmt in ("DROP TABLE IF EXISTS default_catalog.demo.o_regions FORCE",
+                 "CREATE TABLE default_catalog.demo.o_regions (region VARCHAR(16)) DUPLICATE KEY(region) "
+                 "DISTRIBUTED BY HASH(region) BUCKETS 1 PROPERTIES ('replication_num' = '1')",
+                 "INSERT INTO default_catalog.demo.o_regions VALUES ('us')"):
+        if isinstance(text("root", stmt), str):
+            return f"ERROR reset: {stmt}"
+    return then()
 
 
 def olap(user, stmt, table, rows=ORDERS_ROWS, sink=None, keep=False):
@@ -257,24 +270,24 @@ CHECKS = [
                             "WHEN MATCHED THEN DELETE", rf=ORDERS_ROWS, read="m_rf"),
      DENIED),
     # --- INSERT, as Trino: refused under a mask; under a row filter, each row written must pass it
-    ("merle INSERT INTO m_tgt (mask on it)", "0014",
+    ("merle INSERT INTO m_tgt (mask on it)", "0013",
      lambda: write("merle", "INSERT INTO ice.sales.m_tgt VALUES (9, 'us', 'z')"),
      DENIED),
     ("merle INSERT INTO m_rf a row the filter shows", "guard",
      lambda: write("merle", "INSERT INTO ice.sales.m_rf VALUES (9, 'us', 'z')", rf=ORDERS_ROWS, read="m_rf"),
      sorted(TGT_ALL + [(9, "us", "z")])),
-    ("merle INSERT INTO m_rf a row the filter hides", "0014",
+    ("merle INSERT INTO m_rf a row the filter hides", "0013",
      lambda: attempt("merle", "INSERT INTO ice.sales.m_rf VALUES (9, 'eu', 'z')", rf=ORDERS_ROWS, read="m_rf"),
      failed_on_row_filter(TGT_ALL)),
-    ("merle INSERT INTO m_rf a NULL region (filter is NULL)", "0014",
+    ("merle INSERT INTO m_rf a NULL region (filter is NULL)", "0013",
      lambda: attempt("merle", "INSERT INTO ice.sales.m_rf (id, email) VALUES (9, 'z')", rf=ORDERS_ROWS,
                      read="m_rf"),
      failed_on_row_filter(TGT_ALL)),
-    ("merle INSERT INTO m_rf SELECT a shown and a hidden row", "0014",
+    ("merle INSERT INTO m_rf SELECT a shown and a hidden row", "0013",
      lambda: attempt("merle", "INSERT INTO ice.sales.m_rf SELECT 9, 'us', 'z' UNION ALL SELECT 10, 'eu', 'z'",
                      rf=ORDERS_ROWS, read="m_rf"),
      failed_on_row_filter(TGT_ALL)),
-    ("merle INSERT OVERWRITE m_rf", "0014",
+    ("merle INSERT OVERWRITE m_rf", "0013",
      lambda: write("merle", "INSERT OVERWRITE ice.sales.m_rf VALUES (9, 'us', 'z')", rf=ORDERS_ROWS, read="m_rf"),
      DENIED),
     ("alice INSERT INTO m_rf a row merle's filter hides", "guard",
@@ -290,7 +303,7 @@ CHECKS = [
     ("merle UPDATE o_pk a hidden row", "0013",
      lambda: olap("merle", "UPDATE default_catalog.demo.o_pk SET region = 'us' WHERE id = 4", "o_pk"),
      DENIED),
-    ("merle INSERT INTO o_pk over a hidden row (upsert)", "0014",
+    ("merle INSERT INTO o_pk over a hidden row (upsert)", "0013",
      lambda: olap("merle", "INSERT INTO default_catalog.demo.o_pk VALUES (2, 'us', 'z')", "o_pk"),
      DENIED),
     ("merle DELETE FROM o_dup a hidden row (by condition)", "0013",
@@ -299,10 +312,10 @@ CHECKS = [
     ("merle INSERT INTO o_dup a row the filter shows", "guard",
      lambda: olap("merle", "INSERT INTO default_catalog.demo.o_dup VALUES (9, 'us', 'z')", "o_dup"),
      sorted(TGT_ALL + [(9, "us", "z")])),
-    ("merle INSERT INTO o_dup a row the filter hides", "0014",
+    ("merle INSERT INTO o_dup a row the filter hides", "0013",
      lambda: olap("merle", "INSERT INTO default_catalog.demo.o_dup VALUES (9, 'eu', 'z')", "o_dup", keep=True),
      failed_on_row_filter(TGT_ALL)),
-    ("merle INSERT OVERWRITE o_dup", "0014",
+    ("merle INSERT OVERWRITE o_dup", "0013",
      lambda: olap("merle", "INSERT OVERWRITE default_catalog.demo.o_dup VALUES (9, 'us', 'z')", "o_dup"),
      DENIED),
     ("merle UPDATE o_mask SET region = email (copy masked)", "0013",
@@ -311,13 +324,28 @@ CHECKS = [
     ("merle DELETE FROM o_mask WHERE email = <guess> (oracle)", "0013",
      lambda: olap("merle", "DELETE FROM default_catalog.demo.o_mask WHERE email = 'a@x.io'", "o_mask"),
      refused_or(lambda r: row(r, 1) == [(1, "us", "a@x.io")])),
-    ("merle INSERT INTO o_mask (mask on it)", "0014",
+    ("merle INSERT INTO o_mask (mask on it)", "0013",
      lambda: olap("merle", "INSERT INTO default_catalog.demo.o_mask VALUES (9, 'us', 'z')", "o_mask"),
      DENIED),
     ("merle UPDATE o_sink FROM orders", "0013",
      lambda: olap("merle", "UPDATE default_catalog.demo.o_sink SET email = o.email FROM ice.sales.orders o "
                            "WHERE o_sink.id = o.id", "o_sink", rows=SINK_SEED),
      [(1, "?", None), (2, "?", "x"), (3, "?", None), (4, "?", "x")]),
+    # --- row filters beyond a comparison: one that reads another table, one with a lambda
+    ("merle SELECT o_sub (filter reads o_regions)", "guard",
+     lambda: regions(lambda: olap("root", "SELECT 1", "o_sub")
+                     and text("merle", "SELECT id, region, email FROM default_catalog.demo.o_sub ORDER BY id")),
+     [(1, "us", "a@x.io"), (3, "us", "c@x.io")]),
+    ("merle INSERT INTO o_sub (filter reads another table)", "0013",
+     lambda: regions(lambda: olap("merle", "INSERT INTO default_catalog.demo.o_sub VALUES (9, 'us', 'z')", "o_sub",
+                                  keep=True)),
+     lambda r: r[0] == DENIED and r[1] == TGT_ALL),
+    ("merle INSERT INTO o_lam a row the filter shows (lambda)", "guard",
+     lambda: olap("merle", "INSERT INTO default_catalog.demo.o_lam VALUES (9, 'us', 'z')", "o_lam"),
+     sorted(TGT_ALL + [(9, "us", "z")])),
+    ("merle INSERT INTO o_lam a row the filter hides (lambda)", "0013",
+     lambda: olap("merle", "INSERT INTO default_catalog.demo.o_lam VALUES (9, 'eu', 'z')", "o_lam", keep=True),
+     failed_on_row_filter(TGT_ALL)),
     ("alice DELETE FROM o_dup WHERE id = 2", "guard",
      lambda: olap("alice", "DELETE FROM default_catalog.demo.o_dup WHERE id = 2", "o_dup"),
      [r for r in TGT_ALL if r[0] != 2]),
