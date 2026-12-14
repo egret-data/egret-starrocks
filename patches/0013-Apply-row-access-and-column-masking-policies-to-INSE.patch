@@ -1,65 +1,77 @@
-From bd1087107374e656161a6e24f11fd50820ecd5c9 Mon Sep 17 00:00:00 2001
+From 08cad64c5a41d7a697e8866977d6cc2f2aa45cbb Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
-Date: Sun, 13 Dec 2026 19:48:13 +0700
-Subject: [PATCH] Apply the security policies to UPDATE, DELETE and MERGE INTO
- as Trino does
+Date: Mon, 14 Dec 2026 19:10:20 +0700
+Subject: [PATCH 13/17] Apply row access and column masking policies to INSERT,
+ UPDATE, DELETE and MERGE INTO
 
-MERGE INTO (new in 4.2.0), UPDATE and DELETE were analyzed without the
-user's column masks and row filters. The policy marking ran before
-analysis, but these statements have no query until their analyzer builds
-one, so it reached none of their relations. A user under a mask and a row
-filter could copy a table's rows in the clear into a table they may read,
-test hidden values through WHEN, ON and WHERE conditions, copy a masked
-column into another, and change or remove rows the filter hides.
+MERGE INTO, UPDATE and DELETE were analyzed without the user's column
+masks and row filters. The policy marking runs before analysis, but these
+statements have no query until their analyzer builds one, so the marking
+reached none of their relations. An INSERT's target was never checked
+either. A user under a mask and a row filter could copy a table's rows in
+the clear into a table they can read, test hidden values through ON, WHEN
+and WHERE conditions, copy a masked column into another, change or remove
+rows the filter hides, and insert rows it hides. An Iceberg DELETE planned
+as a metadata delete also dropped whole files without the row filter.
 
 The marking now visits what these statements read from (MERGE's source,
 ON and WHEN conditions and values, UPDATE ... FROM, DELETE ... USING, the
-CTEs and subqueries), which the analyzers reuse in the query they build,
-and marks the statement itself for its target. The target follows
-Trino's StatementAnalyzer:
+CTEs and subqueries) and records the statement itself for its target
+(SecurityPolicyRewriteRule.isTargetUnderPolicy, a weak identity set, so
+no AST node takes new state). DmlTargetPolicyCheck follows Trino's
+StatementAnalyzer:
 
-- a column mask on the target refuses MERGE INTO, UPDATE and DELETE: a
-  mask cannot be applied to the rows they read without writing the
-  masked values back or matching on them;
-- a row access policy on the target refuses MERGE INTO and UPDATE;
-- a DELETE under a row access policy removes only the rows the user
-  may see: DeleteAnalyzer applies the policy to the target rows it reads.
-  A DELETE that hands its conditions to the storage (a duplicate,
-  aggregate or unique key table) reads no rows and is refused, and an
-  Iceberg DELETE under the policy is never planned as a metadata delete,
-  which drops whole files from the DELETE's own predicate.
+- a column mask on the target refuses INSERT, UPDATE, DELETE and MERGE;
+- a row access policy on the target refuses UPDATE and MERGE INTO;
+- a DELETE under a row access policy removes only the rows the user can
+  see. One that hands its conditions to the storage (duplicate, aggregate
+  or unique key tables) is refused. An Iceberg DELETE under a policy is
+  never planned as a metadata delete;
+- an INSERT under a row access policy checks each row it writes with
+  assert_true(coalesce(<filter>, false)), after defaults are filled and
+  values cast. INSERT OVERWRITE and INSERT into primary, unique or
+  aggregate key tables can change existing rows and are refused. Only
+  appends (duplicate key, Iceberg, Hive) are checked row by row; others
+  are refused. The policy's columns resolve through the row's scope, so
+  a lambda keeps its arguments. A policy the INSERT's rows cannot answer
+  before they are stored (a subquery, an AUTO_INCREMENT column the sink
+  fills in) refuses the INSERT with error 5216.
 
-Refusals report error 5215. Statements the FE runs on its own are not
-marked, so they are neither rewritten nor checked, as before.
+Refusals report ERR_ACCESS_DENIED_DML_UNDER_POLICY (5215).
+PlannerMetaLocker locks the tables a DELETE target's policy reads before
+analysis. Statements the FE runs on its own are not marked, so they are
+neither rewritten nor checked, as before.
+
+Upstream: StarRocks/starrocks#86939 (error codes 5210 and 5211 there).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../authorization/DmlTargetPolicyCheck.java   | 102 +++++++
- .../SecurityPolicyRewriteRule.java            |  85 +++++-
+ .../authorization/DmlTargetPolicyCheck.java   | 173 +++++++++
+ .../SecurityPolicyRewriteRule.java            | 111 +++++-
  .../com/starrocks/qe/ConnectProcessor.java    |  19 +-
  .../scheduler/SqlTaskRunProcessor.java        |  11 +-
  .../java/com/starrocks/sql/DeletePlanner.java |   7 +-
+ .../java/com/starrocks/sql/InsertPlanner.java |  54 +++
  .../sql/analyzer/AuthorizerStmtVisitor.java   |   2 +
- .../sql/analyzer/DeleteAnalyzer.java          |   8 +-
- .../com/starrocks/sql/ast/DeleteStmt.java     |  14 +-
- .../com/starrocks/sql/ast/MergeIntoStmt.java  |  14 +-
- .../starrocks/sql/ast/PolicyMarkedDml.java    |  26 ++
- .../com/starrocks/sql/ast/UpdateStmt.java     |  14 +-
- .../DmlTargetPolicyCheckTest.java             | 274 ++++++++++++++++++
- .../IcebergDeleteUnderRowFilterPlanTest.java  |  91 ++++++
- .../java/com/starrocks/common/ErrorCode.java  |   2 +
- 14 files changed, 633 insertions(+), 36 deletions(-)
+ .../sql/analyzer/DeleteAnalyzer.java          |   9 +-
+ .../sql/analyzer/PlannerMetaLocker.java       |   9 +
+ .../DmlTargetPolicyCheckTest.java             | 336 ++++++++++++++++++
+ .../sql/WholePhaseLockPolicyTest.java         |  43 ++-
+ .../IcebergDeleteUnderRowFilterPlanTest.java  |  91 +++++
+ .../plan/InsertUnderRowFilterPlanTest.java    | 115 ++++++
+ .../java/com/starrocks/common/ErrorCode.java  |   5 +
+ 14 files changed, 941 insertions(+), 44 deletions(-)
  create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
- create mode 100644 fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
+ create mode 100644 fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
 new file mode 100644
-index 00000000..94d35c4b
+index 0000000000..58c2048162
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,173 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -77,6 +89,9 @@ index 00000000..94d35c4b
 +package com.starrocks.authorization;
 +
 +import com.starrocks.catalog.Column;
++import com.starrocks.catalog.HiveTable;
++import com.starrocks.catalog.IcebergTable;
++import com.starrocks.catalog.OlapTable;
 +import com.starrocks.catalog.Table;
 +import com.starrocks.catalog.TableName;
 +import com.starrocks.common.ErrorCode;
@@ -86,23 +101,34 @@ index 00000000..94d35c4b
 +import com.starrocks.sql.analyzer.Authorizer;
 +import com.starrocks.sql.ast.DeleteStmt;
 +import com.starrocks.sql.ast.DmlStmt;
++import com.starrocks.sql.ast.InsertStmt;
++import com.starrocks.sql.ast.KeysType;
 +import com.starrocks.sql.ast.MergeIntoStmt;
-+import com.starrocks.sql.ast.PolicyMarkedDml;
 +import com.starrocks.sql.ast.StatementBase;
 +import com.starrocks.sql.ast.TableRef;
 +import com.starrocks.sql.ast.UpdateStmt;
 +import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.ast.expression.SlotRef;
++import com.starrocks.sql.ast.expression.Subquery;
 +
++import java.util.ArrayList;
 +import java.util.List;
 +import java.util.Map;
 +
 +/**
-+ * The security policies of an UPDATE, DELETE or MERGE INTO target, for a statement from a client, as Trino applies
-+ * them (StatementAnalyzer):
++ * The security policies of an INSERT, UPDATE, DELETE or MERGE INTO target, for a statement from a client, as Trino
++ * applies them (StatementAnalyzer):
 + * <ul>
-+ *   <li>a column mask on the target refuses all three: the statement reads the target's rows to write them back
-+ *   or to match them, and a mask cannot be applied to that read without writing the masked values back or
-+ *   matching on them;</li>
++ *   <li>a column mask on the target refuses all four: UPDATE, DELETE and MERGE INTO read the target's rows to write
++ *   them back or to match them, and a mask cannot be applied to that read without writing the masked values back
++ *   or matching on them; Trino refuses an INSERT too;</li>
++ *   <li>an INSERT under a row access policy writes only rows the policy lets its user see: InsertPlanner fails the
++ *   statement on the first row it writes that the policy filters out. An INSERT that can replace or merge into
++ *   rows already in the table is refused, as it could change rows the user may not see: INSERT OVERWRITE, an
++ *   INSERT into a primary, unique or aggregate key table, and an INSERT into any table but a duplicate key, an
++ *   Iceberg or a Hive one. So is an INSERT under a policy that cannot be checked on the rows the INSERT writes, as
++ *   it stands before they are stored: one that reads other tables (a subquery) or an AUTO_INCREMENT column, which
++ *   the storage fills in after the check;</li>
 + *   <li>a row access policy on the target refuses UPDATE and MERGE INTO;</li>
 + *   <li>a DELETE under a row access policy removes only the rows its user may see: DeleteAnalyzer applies the
 + *   policy to the rows it reads. A DELETE that reads no rows, but hands its conditions to the storage (a
@@ -117,36 +143,93 @@ index 00000000..94d35c4b
 +    }
 +
 +    public static void check(StatementBase statement, ConnectContext context) {
-+        if (!(statement instanceof PolicyMarkedDml marked) || !marked.isTargetUnderPolicy()) {
++        if (!(statement instanceof DmlStmt) || !SecurityPolicyRewriteRule.isTargetUnderPolicy(statement)) {
 +            return;
 +        }
 +        if (context == null || context.getCurrentUserIdentity() == null) {
 +            return;
 +        }
-+        TableRef target = ((DmlStmt) statement).getTableRef();
-+        if (target == null) {
++        TableName table = targetName((DmlStmt) statement, context);
++        if (table == null) {
 +            return;
 +        }
-+        TableName table = new TableName(
-+                target.getCatalogName() == null ? context.getCurrentCatalog() : target.getCatalogName(),
-+                target.getDbName() == null ? context.getDatabase() : target.getDbName(),
-+                target.getTableName());
 +
 +        String action = statement instanceof MergeIntoStmt ? "MERGE INTO"
-+                : statement instanceof UpdateStmt ? "UPDATE" : "DELETE";
++                : statement instanceof UpdateStmt ? "UPDATE"
++                : statement instanceof InsertStmt insert ? (insert.isOverwrite() ? "INSERT OVERWRITE" : "INSERT")
++                : "DELETE";
 +        if (hasColumnMask(context, table)) {
 +            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_DML_UNDER_POLICY, action, table.toString(),
 +                    "column masking");
 +        }
-+        if (Authorizer.getRowAccessPolicy(context, table) == null) {
++        Expr rowAccess = Authorizer.getRowAccessPolicy(context, table);
++        if (rowAccess == null) {
 +            return;
 +        }
 +        if (statement instanceof DeleteStmt delete && delete.getQueryStatement() != null) {
 +            // DeleteAnalyzer applied the row access policy to the rows it deletes.
 +            return;
 +        }
++        if (statement instanceof InsertStmt insert && !insert.isOverwrite() && appendsOnly(insert.getTargetTable())) {
++            String unchecked = whyNotCheckableOnInsert(rowAccess, insert.getTargetTable());
++            if (unchecked != null) {
++                throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY,
++                        table.toString(), unchecked);
++            }
++            // InsertPlanner checks every row it writes against the row access policy.
++            return;
++        }
 +        throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_DML_UNDER_POLICY, action, table.toString(),
 +                "row access");
++    }
++
++    /**
++     * The table an INSERT, UPDATE, DELETE or MERGE INTO writes, or null when it writes no table (INSERT INTO FILES(),
++     * into the blackhole table, or the INSERT of a CREATE TABLE AS SELECT, whose table is new).
++     */
++    public static TableName targetName(DmlStmt statement, ConnectContext context) {
++        if (statement instanceof InsertStmt insert && (insert.useTableFunctionAsTargetTable()
++                || insert.useBlackHoleTableAsTargetTable() || insert.isForCTAS())) {
++            return null;
++        }
++        TableRef target = statement.getTableRef();
++        if (target == null || target.getTableName() == null) {
++            return null;
++        }
++        return new TableName(
++                target.getCatalogName() == null ? context.getCurrentCatalog() : target.getCatalogName(),
++                target.getDbName() == null ? context.getDatabase() : target.getDbName(),
++                target.getTableName());
++    }
++
++    /** An INSERT into the table only adds rows: it never replaces or merges into a row already there. */
++    private static boolean appendsOnly(Table table) {
++        if (table instanceof OlapTable olap) {
++            return olap.getKeysType() == KeysType.DUP_KEYS;
++        }
++        return table instanceof IcebergTable || table instanceof HiveTable;
++    }
++
++    /**
++     * Why InsertPlanner cannot check the rows an INSERT writes into the table against this row access policy, or
++     * null when it can. It evaluates the policy over each row as it stands before the table sink: a subquery would
++     * have to be planned as a join into the INSERT, and an AUTO_INCREMENT column is still NULL there, as the sink
++     * fills it in after the check.
++     */
++    public static String whyNotCheckableOnInsert(Expr rowAccess, Table table) {
++        if (rowAccess.containsSubclass(Subquery.class)) {
++            return "it reads other tables";
++        }
++        List<SlotRef> slots = new ArrayList<>();
++        rowAccess.collect(SlotRef.class, slots);
++        for (SlotRef slot : slots) {
++            Column column = table == null ? null : table.getColumn(slot.getColumnName());
++            if (column != null && column.isAutoIncrement()) {
++                return "it reads the AUTO_INCREMENT column " + column.getName() + ", which the table fills in after "
++                        + "the check";
++            }
++        }
++        return null;
 +    }
 +
 +    private static boolean hasColumnMask(ConnectContext context, TableName name) {
@@ -163,14 +246,22 @@ index 00000000..94d35c4b
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 572f5635..da65431d 100644
+index 572f56353b..b5ec8bb411 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-@@ -20,6 +20,12 @@ import com.starrocks.qe.ConnectContext;
+@@ -14,12 +14,20 @@
+ 
+ package com.starrocks.authorization;
+ 
++import com.google.common.collect.MapMaker;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.TableName;
+ import com.starrocks.qe.ConnectContext;
  import com.starrocks.sql.analyzer.AnalyzerUtils;
  import com.starrocks.sql.analyzer.Authorizer;
  import com.starrocks.sql.ast.AstTraverser;
 +import com.starrocks.sql.ast.DeleteStmt;
++import com.starrocks.sql.ast.InsertStmt;
 +import com.starrocks.sql.ast.MergeIntoStmt;
 +import com.starrocks.sql.ast.MergeWhenClause;
 +import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
@@ -179,7 +270,7 @@ index 572f5635..da65431d 100644
  import com.starrocks.sql.ast.QueryStatement;
  import com.starrocks.sql.ast.Relation;
  import com.starrocks.sql.ast.SelectList;
-@@ -27,6 +33,7 @@ import com.starrocks.sql.ast.SelectListItem;
+@@ -27,6 +35,7 @@ import com.starrocks.sql.ast.SelectListItem;
  import com.starrocks.sql.ast.SelectRelation;
  import com.starrocks.sql.ast.StatementBase;
  import com.starrocks.sql.ast.TableRelation;
@@ -187,7 +278,22 @@ index 572f5635..da65431d 100644
  import com.starrocks.sql.ast.ViewRelation;
  import com.starrocks.sql.ast.expression.Expr;
  import com.starrocks.sql.ast.expression.SlotRef;
-@@ -47,13 +54,79 @@ public class SecurityPolicyRewriteRule {
+@@ -41,19 +50,109 @@ import java.util.TreeSet;
+ import java.util.stream.Collectors;
+ 
+ public class SecurityPolicyRewriteRule {
++    /**
++     * The INSERT, UPDATE, DELETE and MERGE INTO statements markRelationsForRewrite marked: their target is subject to
++     * the user's security policies (DmlTargetPolicyCheck, DeleteAnalyzer, InsertPlanner). The target is not a relation
++     * before analysis, and AST nodes take no new state after parsing, so the mark is kept here, by identity. The keys
++     * are weak: a statement is forgotten once nothing refers to it any more.
++     */
++    private static final Set<StatementBase> DML_TARGETS_UNDER_POLICY =
++            Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
++
+     /**
+      * Marks every relation of a user statement so the analyzer applies the column masking and row access
+      * policies to it. Every entry point that runs a user's SQL must call this before analysis: a relation
       * that is not marked is read without any mask or row filter.
       */
      public static void markRelationsForRewrite(StatementBase statement) {
@@ -200,10 +306,18 @@ index 572f5635..da65431d 100644
 +    }
 +
 +    /**
++     * Whether markRelationsForRewrite marked this INSERT, UPDATE, DELETE or MERGE INTO, i.e. it comes from a client
++     * and its target is subject to its user's security policies. Statements the FE runs on its own are not marked.
++     */
++    public static boolean isTargetUnderPolicy(StatementBase statement) {
++        return statement != null && DML_TARGETS_UNDER_POLICY.contains(statement);
++    }
++
++    /**
 +     * Marks every relation it reaches. An UPDATE, DELETE or MERGE INTO has no QueryStatement before analysis (the
 +     * analyzer builds it), so the default traversal reaches none of its relations: visit what the user wrote,
-+     * which the analyzers reuse as is in the query they build, and mark the statement itself for its target
-+     * (DmlTargetPolicyCheck, DeleteAnalyzer).
++     * which the analyzers reuse as is in the query they build. An INSERT, UPDATE, DELETE or MERGE INTO is marked
++     * itself for its target (isTargetUnderPolicy).
 +     */
 +    private static class PolicyRelationMarker extends AstTraverser<Void, Void> {
 +        @Override
@@ -213,8 +327,15 @@ index 572f5635..da65431d 100644
 +        }
 +
 +        @Override
++        public Void visitInsertStatement(InsertStmt statement, Void context) {
++            // The query an INSERT writes is analyzed as is: the default traversal marks its relations.
++            DML_TARGETS_UNDER_POLICY.add(statement);
++            return super.visitInsertStatement(statement, context);
++        }
++
++        @Override
 +        public Void visitUpdateStatement(UpdateStmt statement, Void context) {
-+            statement.setTargetUnderPolicy(true);
++            DML_TARGETS_UNDER_POLICY.add(statement);
 +            if (statement.getQueryStatement() == null) {
 +                visitAll(statement.getCommonTableExpressions());
 +                visitAll(statement.getFromRelations());
@@ -228,19 +349,18 @@ index 572f5635..da65431d 100644
 +
 +        @Override
 +        public Void visitDeleteStatement(DeleteStmt statement, Void context) {
-+            statement.setTargetUnderPolicy(true);
++            DML_TARGETS_UNDER_POLICY.add(statement);
 +            if (statement.getQueryStatement() == null) {
 +                visitAll(statement.getCommonTableExpressions());
 +                visitAll(statement.getUsingRelations());
 +                visitIfPresent(statement.getWherePredicate());
-             }
--        }.visit(statement);
++            }
 +            return super.visitDeleteStatement(statement, context);
 +        }
 +
 +        @Override
 +        public Void visitMergeIntoStatement(MergeIntoStmt statement, Void context) {
-+            statement.setTargetUnderPolicy(true);
++            DML_TARGETS_UNDER_POLICY.add(statement);
 +            if (statement.getQueryStatement() == null) {
 +                visitIfPresent(statement.getSourceRelation());
 +                visitIfPresent(statement.getMergeCondition());
@@ -255,7 +375,8 @@ index 572f5635..da65431d 100644
 +                        }
 +                    }
 +                }
-+            }
+             }
+-        }.visit(statement);
 +            return super.visitMergeIntoStatement(statement, context);
 +        }
 +
@@ -274,7 +395,7 @@ index 572f5635..da65431d 100644
  
      public static QueryStatement buildView(ConnectContext context, Relation relation, TableName tableName) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
-index a47e078e..c2cf552b 100644
+index a47e078e1a..c2cf552bc1 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
 @@ -40,6 +40,7 @@ import com.starrocks.authentication.AuthenticationException;
@@ -330,7 +451,7 @@ index a47e078e..c2cf552b 100644
  
              executor = doProxyExecute(result, request, statement, requestFE);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
-index f90ba369..04cb4436 100644
+index f90ba369ae..04cb4436a2 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
 @@ -14,12 +14,11 @@
@@ -363,7 +484,7 @@ index f90ba369..04cb4436 100644
              executor = StmtExecutor.newInternalExecutor(ctx, sqlStmt);
              ctx.setExecutor(executor);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
-index 2a9502c1..08ceeea0 100644
+index 2a9502c10e..08ceeea000 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
 @@ -44,7 +44,9 @@ import com.starrocks.server.GlobalStateMgr;
@@ -389,8 +510,115 @@ index 2a9502c1..08ceeea0 100644
              ScalarOperator predicate = singleRelation && deleteStatement.getTargetBranch() == null
                      ? extractPredicateFromOptExpression(logicalPlan.getRoot()) : null;
              if (predicate != null && connectorMetadata.isPresent()) {
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
+index ec6033cee4..a4abd0d8c9 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
+@@ -21,9 +21,12 @@ import com.google.common.collect.Lists;
+ import com.google.common.collect.Sets;
+ import com.starrocks.alter.SchemaChangeHandler;
+ import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
++import com.starrocks.authorization.DmlTargetPolicyCheck;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.ColumnId;
+ import com.starrocks.catalog.Database;
++import com.starrocks.catalog.FunctionSet;
+ import com.starrocks.catalog.HiveTable;
+ import com.starrocks.catalog.IcebergTable;
+ import com.starrocks.catalog.MaterializedIndexMeta;
+@@ -36,6 +39,7 @@ import com.starrocks.catalog.TableName;
+ import com.starrocks.common.Config;
+ import com.starrocks.common.ErrorCode;
+ import com.starrocks.common.ErrorReport;
++import com.starrocks.common.ErrorReportException;
+ import com.starrocks.common.Pair;
+ import com.starrocks.common.StarRocksException;
+ import com.starrocks.common.profile.Timer;
+@@ -57,6 +61,7 @@ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.qe.SessionVariable;
+ import com.starrocks.server.GlobalStateMgr;
+ import com.starrocks.sql.analyzer.AnalyzeState;
++import com.starrocks.sql.analyzer.Authorizer;
+ import com.starrocks.sql.analyzer.ExpressionAnalyzer;
+ import com.starrocks.sql.analyzer.Field;
+ import com.starrocks.sql.analyzer.PlannerMetaLocker;
+@@ -71,10 +76,12 @@ import com.starrocks.sql.ast.SelectListItem;
+ import com.starrocks.sql.ast.SelectRelation;
+ import com.starrocks.sql.ast.TableRef;
+ import com.starrocks.sql.ast.ValuesRelation;
++import com.starrocks.sql.ast.expression.BoolLiteral;
+ import com.starrocks.sql.ast.expression.CastExpr;
+ import com.starrocks.sql.ast.expression.DefaultValueExpr;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.ast.expression.ExprUtils;
++import com.starrocks.sql.ast.expression.FunctionCallExpr;
+ import com.starrocks.sql.ast.expression.LiteralExpr;
+ import com.starrocks.sql.ast.expression.NullLiteral;
+ import com.starrocks.sql.ast.expression.SlotRef;
+@@ -458,6 +465,9 @@ public class InsertPlanner {
+         optExprBuilder =
+                 castOutputColumnsTypeToTargetColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
+ 
++        //7.1 Fail a client's INSERT on a row its user's row access policy on the target filters out
++        optExprBuilder = checkRowAccessPolicy(columnRefFactory, insertStmt, outputColumns, optExprBuilder, session);
++
+         //8. Optimize logical plan and build physical plan
+         logicalPlan = new LogicalPlan(optExprBuilder, outputColumns, logicalPlan.getCorrelation());
+ 
+@@ -897,6 +907,50 @@ public class InsertPlanner {
+         return logicalPlan.getRootBuilder().withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
+     }
+ 
++    /**
++     * An INSERT from a client writes only rows its user may see: as Trino does, every row is checked, as it will be
++     * stored (defaults filled in, cast to the column types), against the user's row access policy on the target, and
++     * the statement fails on the first one the policy filters out, or that it evaluates to NULL.
++     * DmlTargetPolicyCheck refused the INSERTs that could change a row already in the table.
++     */
++    private OptExprBuilder checkRowAccessPolicy(ColumnRefFactory columnRefFactory, InsertStmt insertStatement,
++                                                List<ColumnRefOperator> outputColumns, OptExprBuilder root,
++                                                ConnectContext session) {
++        if (!SecurityPolicyRewriteRule.isTargetUnderPolicy(insertStatement) || session.getCurrentUserIdentity() == null) {
++            return root;
++        }
++        TableName tableName = DmlTargetPolicyCheck.targetName(insertStatement, session);
++        Expr rowFilter = tableName == null ? null : Authorizer.getRowAccessPolicy(session, tableName);
++        if (rowFilter == null) {
++            return root;
++        }
++        // DmlTargetPolicyCheck refused these already; a session that bypasses it must not get a wrong check either.
++        String unchecked = DmlTargetPolicyCheck.whyNotCheckableOnInsert(rowFilter, insertStatement.getTargetTable());
++        if (unchecked != null) {
++            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY,
++                    tableName.toString(), unchecked);
++        }
++        Expr check = new FunctionCallExpr(FunctionSet.ASSERT_TRUE, Lists.newArrayList(
++                new FunctionCallExpr(FunctionSet.COALESCE, Lists.newArrayList(rowFilter, new BoolLiteral(false))),
++                new StringLiteral("Access denied; a row written into " + tableName
++                        + " does not satisfy the row access policy that applies to it for this user")));
++        // The row as it will be stored: field i of the scope is column i of outputFullSchema, i.e. outputColumns[i].
++        // Resolving the policy's columns through the scope leaves the arguments of a lambda in it to the lambda.
++        Scope rowScope = new Scope(RelationId.anonymous(), new RelationFields(outputFullSchema.stream()
++                .map(col -> new Field(col.getName(), col.getType(), tableName, null))
++                .collect(Collectors.toList())));
++        ExpressionAnalyzer.analyzeExpression(check, new AnalyzeState(), rowScope, session);
++        ExpressionMapping expressionMapping =
++                new ExpressionMapping(rowScope, new ArrayList<>(outputColumns.subList(0, outputFullSchema.size())));
++        ScalarOperator assertion = SqlToScalarOperatorTranslator.translate(check, expressionMapping, columnRefFactory);
++
++        // assert_true is evaluated even though no column reads it (PruneProjectColumnsRule, MergeTwoProjectRule).
++        Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
++        outputColumns.forEach(column -> columnRefMap.put(column, column));
++        columnRefMap.put(columnRefFactory.create(assertion, assertion.getType(), assertion.isNullable()), assertion);
++        return root.withNewRoot(new LogicalProjectOperator(columnRefMap));
++    }
++
+     private OptExprBuilder fillGeneratedColumns(ColumnRefFactory columnRefFactory, InsertStmt insertStatement,
+                                                 List<ColumnRefOperator> outputColumns, OptExprBuilder root,
+                                                 ConnectContext session) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 8506caae..6e205bcb 100644
+index 197dce2e0e..bf2eaf814b 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
@@ -410,144 +638,72 @@ index 8506caae..6e205bcb 100644
  
      // --------------------------------- Query Statement -------------------------------------
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
-index 03e7c6d2..a93e64c1 100644
+index 03e7c6d2e0..b8d7b28f53 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
-@@ -260,6 +260,9 @@ public class DeleteAnalyzer {
+@@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
+ 
+ import com.google.common.base.Strings;
+ import com.google.common.collect.Lists;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.IcebergTable;
+ import com.starrocks.catalog.MaterializedView;
+@@ -260,6 +261,9 @@ public class DeleteAnalyzer {
          // Create table relation with WHERE predicate
          TableRelation tableRelation = new TableRelation(tableName);
          AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
 +        // A DELETE from a client removes only the rows its user may see: the target's row access policy applies to
 +        // the rows it reads (DmlTargetPolicyCheck refuses it when a column mask applies).
-+        tableRelation.setNeedRewrittenByPolicy(deleteStatement.isTargetUnderPolicy());
++        tableRelation.setNeedRewrittenByPolicy(SecurityPolicyRewriteRule.isTargetUnderPolicy(deleteStatement));
          Relation relation = tableRelation;
          if (deleteStatement.getUsingRelations() != null) {
              for (Relation r : deleteStatement.getUsingRelations()) {
-@@ -346,7 +349,10 @@ public class DeleteAnalyzer {
+@@ -346,7 +350,10 @@ public class DeleteAnalyzer {
              throw new SemanticException("analyze delete failed", e);
          }
  
 -        Relation relation = new TableRelation(tableName);
 +        TableRelation targetRelation = new TableRelation(tableName);
 +        // As for an Iceberg target: the row access policy applies to the rows a client's DELETE reads.
-+        targetRelation.setNeedRewrittenByPolicy(deleteStatement.isTargetUnderPolicy());
++        targetRelation.setNeedRewrittenByPolicy(SecurityPolicyRewriteRule.isTargetUnderPolicy(deleteStatement));
 +        Relation relation = targetRelation;
          if (deleteStatement.getUsingRelations() != null) {
              for (Relation r : deleteStatement.getUsingRelations()) {
                  relation = new JoinRelation(null, relation, r, null, false);
-diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
-index 108a1438..24a3c94c 100644
---- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
-+++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/DeleteStmt.java
-@@ -42,7 +42,19 @@ import com.starrocks.sql.parser.NodePosition;
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
+index b55054cf47..f0e10b0c69 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
+@@ -15,6 +15,7 @@ package com.starrocks.sql.analyzer;
  
- import java.util.List;
- 
--public class DeleteStmt extends DmlStmt {
-+public class DeleteStmt extends DmlStmt implements PolicyMarkedDml {
-+    private boolean targetUnderPolicy = false;
-+
-+    @Override
-+    public boolean isTargetUnderPolicy() {
-+        return targetUnderPolicy;
-+    }
-+
-+    @Override
-+    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
-+        this.targetUnderPolicy = targetUnderPolicy;
-+    }
-+
-     // the Iceberg branch to read and write, or null for the main branch
-     private final String targetBranch;
- 
-diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
-index 77a3f9ed..8be6ea6a 100644
---- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
-+++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/MergeIntoStmt.java
-@@ -20,7 +20,19 @@ import com.starrocks.sql.parser.NodePosition;
- 
- import java.util.List;
- 
--public class MergeIntoStmt extends DmlStmt {
-+public class MergeIntoStmt extends DmlStmt implements PolicyMarkedDml {
-+    private boolean targetUnderPolicy = false;
-+
-+    @Override
-+    public boolean isTargetUnderPolicy() {
-+        return targetUnderPolicy;
-+    }
-+
-+    @Override
-+    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
-+        this.targetUnderPolicy = targetUnderPolicy;
-+    }
-+
-     // the Iceberg branch to read and write, or null for the main branch
-     private final String targetBranch;
- 
-diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
-new file mode 100644
-index 00000000..479aff80
---- /dev/null
-+++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/PolicyMarkedDml.java
-@@ -0,0 +1,26 @@
-+// Copyright 2021-present StarRocks, Inc. All rights reserved.
-+//
-+// Licensed under the Apache License, Version 2.0 (the "License");
-+// you may not use this file except in compliance with the License.
-+// You may obtain a copy of the License at
-+//
-+//     https://www.apache.org/licenses/LICENSE-2.0
-+//
-+// Unless required by applicable law or agreed to in writing, software
-+// distributed under the License is distributed on an "AS IS" BASIS,
-+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-+// See the License for the specific language governing permissions and
-+// limitations under the License.
-+
-+package com.starrocks.sql.ast;
-+
-+/**
-+ * An UPDATE, DELETE or MERGE INTO whose target is subject to the user's security policies, as the relations of a
-+ * statement from a client are (SecurityPolicyRewriteRule#markRelationsForRewrite). The target is not a relation
-+ * before analysis, so the statement itself carries the mark; statements the FE runs on its own are not marked.
-+ */
-+public interface PolicyMarkedDml {
-+    boolean isTargetUnderPolicy();
-+
-+    void setTargetUnderPolicy(boolean targetUnderPolicy);
-+}
-diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
-index d8e640a7..4d682cec 100644
---- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
-+++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/UpdateStmt.java
-@@ -23,7 +23,19 @@ import com.starrocks.sql.parser.NodePosition;
- import java.util.List;
- import java.util.Set;
- 
--public class UpdateStmt extends DmlStmt {
-+public class UpdateStmt extends DmlStmt implements PolicyMarkedDml {
-+    private boolean targetUnderPolicy = false;
-+
-+    @Override
-+    public boolean isTargetUnderPolicy() {
-+        return targetUnderPolicy;
-+    }
-+
-+    @Override
-+    public void setTargetUnderPolicy(boolean targetUnderPolicy) {
-+        this.targetUnderPolicy = targetUnderPolicy;
-+    }
-+
-     // the Iceberg branch to read and write, or null for the main branch
-     private final String targetBranch;
- 
+ import com.google.common.base.Strings;
+ import com.google.common.collect.Maps;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.Database;
+ import com.starrocks.catalog.InternalCatalog;
+@@ -529,6 +530,14 @@ public class PlannerMetaLocker implements AutoCloseable {
+             TableName tableName = TableName.fromTableRef(tableRef);
+             Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
+             put(dbAndTable);
++            // A client's DELETE reads its target through the user's row access policy (DeleteAnalyzer), as the
++            // analyzer reads a relation it rewrites: lock what the policy reads too. A policy that refuses the DELETE
++            // instead (DmlTargetPolicyCheck) is looked up here for nothing, as for a SELECT it refuses.
++            if (dbAndTable != null && !analyzed && !externalPoliciesOnly
++                    && SecurityPolicyRewriteRule.isTargetUnderPolicy(node)) {
++                visitPolicyBodies(new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
++                        dbAndTable.first.getFullName(), dbAndTable.second.getName()), dbAndTable.second);
++            }
+             // See the UPDATE override: the raw USING clause, the CTEs and the where predicate's subqueries
+             // are where a DELETE's other tables are before the analyzer builds its query statement.
+             visitRawDmlClauses(node.getCommonTableExpressions(), node.getUsingRelations(),
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
 new file mode 100644
-index 00000000..10299a69
+index 0000000000..4798c49db4
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,336 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -576,7 +732,6 @@ index 00000000..10299a69
 +import com.starrocks.sql.ast.MergeWhenMatchedUpdateClause;
 +import com.starrocks.sql.ast.MergeWhenNotMatchedInsertClause;
 +import com.starrocks.sql.ast.ParseNode;
-+import com.starrocks.sql.ast.PolicyMarkedDml;
 +import com.starrocks.sql.ast.Relation;
 +import com.starrocks.sql.ast.SelectRelation;
 +import com.starrocks.sql.ast.StatementBase;
@@ -590,6 +745,7 @@ index 00000000..10299a69
 +import org.junit.jupiter.api.Assertions;
 +import org.junit.jupiter.api.BeforeAll;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentMatcher;
 +import org.mockito.MockedStatic;
 +import org.mockito.Mockito;
 +
@@ -598,8 +754,9 @@ index 00000000..10299a69
 +import java.util.Map;
 +
 +/**
-+ * The policies of an UPDATE, DELETE or MERGE INTO target, as Trino applies them: a mask refuses all three, a row
-+ * filter refuses UPDATE and MERGE INTO, and a DELETE under a row filter removes only the rows its user may see.
++ * The policies of an INSERT, UPDATE, DELETE or MERGE INTO target, as Trino applies them: a mask refuses all four, a
++ * row filter refuses UPDATE and MERGE INTO, a DELETE under a row filter removes only the rows its user may see, and
++ * an INSERT under one writes only such rows (refused when it could change rows already in the table).
 + * The relations these statements read from are marked for the policy rewrite before analysis, as a query's are.
 + */
 +public class DmlTargetPolicyCheckTest {
@@ -614,6 +771,8 @@ index 00000000..10299a69
 +                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
 +                .withTable("CREATE TABLE customers_dup (id BIGINT, phone VARCHAR(64)) DUPLICATE KEY(id) " +
 +                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
++                .withTable("CREATE TABLE customers_auto (id BIGINT AUTO_INCREMENT, phone VARCHAR(64)) " +
++                        "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')")
 +                .withTable("CREATE TABLE other (id BIGINT, v VARCHAR(64)) PRIMARY KEY(id) " +
 +                        "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
 +    }
@@ -644,15 +803,16 @@ index 00000000..10299a69
 +        void run(StatementBase stmt);
 +    }
 +
-+    /** Runs body with a row filter or masks on db_dml.customers and customers_dup; returns what it threw, or null. */
++    /**
++     * Runs body with a row filter or masks on db_dml.customers*; returns what it threw, or null.
++     */
 +    private static Throwable withPolicy(String sql, Expr rowFilter, Map<String, Expr> masks, Body body) {
++        ArgumentMatcher<TableName> customers = t -> t != null && t.getTbl().startsWith("customers");
 +        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
-+            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
-+                    Mockito.argThat((TableName t) -> t != null && t.getTbl().startsWith("customers"))))
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(), Mockito.argThat(customers)))
 +                    .thenReturn(rowFilter);
-+            authorizer.when(() -> Authorizer.getColumnMaskingPolicy(Mockito.any(),
-+                    Mockito.argThat((TableName t) -> t != null && t.getTbl().startsWith("customers")), Mockito.any()))
-+                    .thenReturn(masks);
++            authorizer.when(() -> Authorizer.getColumnMaskingPolicy(Mockito.any(), Mockito.argThat(customers),
++                    Mockito.any())).thenReturn(masks);
 +            StatementBase stmt = parse(sql);
 +            try {
 +                body.run(stmt);
@@ -760,9 +920,46 @@ index 00000000..10299a69
 +
 +        Assertions.assertNull(update);
 +        Assertions.assertNull(delete);
-+        Assertions.assertFalse(((PolicyMarkedDml) analyzed.get(0)).isTargetUnderPolicy());
++        Assertions.assertFalse(SecurityPolicyRewriteRule.isTargetUnderPolicy(analyzed.get(0)));
 +        SelectRelation select = (SelectRelation) ((DeleteStmt) analyzed.get(0)).getQueryStatement().getQueryRelation();
 +        Assertions.assertInstanceOf(TableRelation.class, select.getRelation());
++    }
++
++    @Test
++    public void aMaskOnTheTargetRefusesInsert() {
++        Throwable insert = client("INSERT INTO db_dml.customers_dup VALUES (5, '010')", null,
++                Map.of("phone", expr("NULL")));
++
++        Assertions.assertTrue(refused(insert, "column masking"), String.valueOf(insert));
++        Assertions.assertTrue(insert.getMessage().contains("INSERT"), insert.getMessage());
++    }
++
++    @Test
++    public void anInsertUnderARowFilterThatOnlyAddsRowsIsChecked() {
++        // Allowed here; InsertPlanner checks the rows it writes (InsertUnderRowFilterPlanTest).
++        Throwable insert = client("INSERT INTO db_dml.customers_dup VALUES (1, '010')", expr("id = 1"), Map.of());
++
++        Assertions.assertNull(insert);
++    }
++
++    @Test
++    public void anInsertThatCanChangeRowsAlreadyThereIsRefusedUnderARowFilter() {
++        // A primary key table replaces the row with the same key, which may be one the user may not see.
++        Throwable upsert = client("INSERT INTO db_dml.customers VALUES (2, '010')", expr("id = 1"), Map.of());
++        Throwable overwrite = client("INSERT OVERWRITE db_dml.customers_dup VALUES (1, '010')", expr("id = 1"),
++                Map.of());
++
++        Assertions.assertTrue(refused(upsert, "row access"), String.valueOf(upsert));
++        Assertions.assertTrue(refused(overwrite, "row access"), String.valueOf(overwrite));
++        Assertions.assertTrue(overwrite.getMessage().contains("INSERT OVERWRITE"), overwrite.getMessage());
++    }
++
++    @Test
++    public void insertsTheFeRunsOnItsOwnAreNotChecked() {
++        Throwable insert = run("INSERT INTO db_dml.customers VALUES (2, '010')", expr("id = 1"),
++                Map.of("phone", expr("NULL")), false, new ArrayList<>());
++
++        Assertions.assertNull(insert);
 +    }
 +
 +    @Test
@@ -790,8 +987,8 @@ index 00000000..10299a69
 +        Assertions.assertEquals(2, deleteTables.size(), deleteTables.toString());
 +        Assertions.assertTrue(updateTables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
 +        Assertions.assertTrue(deleteTables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
-+        Assertions.assertTrue(update.isTargetUnderPolicy());
-+        Assertions.assertTrue(delete.isTargetUnderPolicy());
++        Assertions.assertTrue(SecurityPolicyRewriteRule.isTargetUnderPolicy(update));
++        Assertions.assertTrue(SecurityPolicyRewriteRule.isTargetUnderPolicy(delete));
 +    }
 +
 +    @Test
@@ -819,12 +1016,137 @@ index 00000000..10299a69
 +        // source, ON, WHEN condition, UPDATE SET value, INSERT value
 +        Assertions.assertEquals(5, tables.size(), tables.toString());
 +        Assertions.assertTrue(tables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
-+        Assertions.assertTrue(merge.isTargetUnderPolicy());
++        Assertions.assertTrue(SecurityPolicyRewriteRule.isTargetUnderPolicy(merge));
++    }
++
++    @Test
++    public void anInsertUnderARowFilterThatCannotBeCheckedOnTheRowsIsRefused() {
++        // The INSERT's own rows cannot answer a policy that reads other tables, nor one that reads an AUTO_INCREMENT
++        // column, which the table fills in after the check: refused with the reason, not failing in the planner.
++        Throwable subquery = client("INSERT INTO db_dml.customers_dup VALUES (1, '010')",
++                expr("id IN (SELECT id FROM db_dml.other)"), Map.of());
++        Throwable exists = client("INSERT INTO db_dml.customers_dup VALUES (1, '010')",
++                expr("EXISTS (SELECT 1 FROM db_dml.other o WHERE o.id = id)"), Map.of());
++        Throwable autoIncrement = client("INSERT INTO db_dml.customers_auto (phone) VALUES ('010')",
++                expr("id IS NOT NULL"), Map.of());
++
++        for (Throwable t : List.of(subquery, exists)) {
++            Assertions.assertTrue(t instanceof ErrorReportException e
++                    && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY
++                    && e.getMessage().contains("it reads other tables"), String.valueOf(t));
++        }
++        Assertions.assertTrue(autoIncrement instanceof ErrorReportException e
++                && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY
++                && e.getMessage().contains("AUTO_INCREMENT column id"), String.valueOf(autoIncrement));
 +    }
 +}
+diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
+index 98f8b3e3a5..71439d0176 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
+@@ -14,18 +14,19 @@
+ 
+ package com.starrocks.sql;
+ 
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.OlapTable;
+ import com.starrocks.catalog.Table;
+ import com.starrocks.catalog.TableName;
++import com.starrocks.common.ErrorCode;
++import com.starrocks.common.ErrorReportException;
+ import com.starrocks.common.util.UUIDUtil;
+ import com.starrocks.common.util.concurrent.lock.LockManager;
+ import com.starrocks.common.util.concurrent.lock.LockType;
+ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.server.GlobalStateMgr;
+ import com.starrocks.sql.analyzer.Authorizer;
+-import com.starrocks.sql.ast.AstTraverser;
+-import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
+@@ -61,6 +62,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+     private static final String MAP_DB = "test_policy_lock_map";
+     private static final String GUARDED = "test.t_policy_lock";
+     private static final String VIEW = "test.v_policy_lock";
++    private static final String GUARDED_PK = "test.t_policy_lock_pk";
+ 
+     private final Set<String> pruned = new CopyOnWriteArraySet<>();
+     private final List<String> prunedWithoutLock = new CopyOnWriteArrayList<>();
+@@ -73,6 +75,8 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+         starRocksAssert.useDatabase("test").withTable("CREATE TABLE " + GUARDED + " (k1 BIGINT, v1 BIGINT) "
+                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+         starRocksAssert.withView("CREATE VIEW " + VIEW + " AS SELECT k1, v1 FROM " + GUARDED);
++        starRocksAssert.withTable("CREATE TABLE " + GUARDED_PK + " (k1 BIGINT, v1 BIGINT) "
++                + "PRIMARY KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+     }
+ 
+     @BeforeEach
+@@ -81,7 +85,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+         new MockUp<Authorizer>() {
+             @Mock
+             public Expr getRowAccessPolicy(ConnectContext context, TableName tableName) {
+-                if (!"t_policy_lock".equalsIgnoreCase(tableName.getTbl())) {
++                if (!tableName.getTbl().toLowerCase().startsWith("t_policy_lock")) {
+                     return null;
+                 }
+                 return SqlParser.parseSqlToExpr("EXISTS (SELECT 1 FROM " + MAP_DB + ".t_map m WHERE m.k = k1)",
+@@ -123,19 +127,16 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+         connectContext.getSessionVariable().setCboUseDBLock(cboUseDBLock);
+     }
+ 
+-    /** Plans the way a client statement is planned: ConnectProcessor marks every relation for the policy rewrite. */
++    /**
++     * Plans the way a client statement is planned: ConnectProcessor marks every relation for the policy rewrite, and
++     * the target of an INSERT, UPDATE, DELETE or MERGE INTO.
++     */
+     private static String planWithPolicies(String sql) throws Exception {
+         connectContext.setQueryId(UUIDUtil.genUUID());
+         connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
+         connectContext.setThreadLocalInfo();
+         StatementBase stmt = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
+-        new AstTraverser<Void, Void>() {
+-            @Override
+-            public Void visitRelation(Relation relation, Void context) {
+-                relation.setNeedRewrittenByPolicy(true);
+-                return null;
+-            }
+-        }.visit(stmt);
++        SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
+         ExecPlan execPlan = StatementPlanner.plan(stmt, connectContext);
+         return execPlan.getExplainString(TExplainLevel.NORMAL);
+     }
+@@ -171,6 +172,26 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+         assertPolicyTablePlannedUnderTheLock("INSERT INTO test.t0 SELECT k1, v1, v1 FROM " + GUARDED);
+     }
+ 
++    /** A DELETE reads its target through the policy (DeleteAnalyzer): what the policy reads is locked too. */
++    @Test
++    public void testRowAccessPolicyTableIsLockedForADeleteUnderThePolicy() throws Exception {
++        assertPolicyTablePlannedUnderTheLock("DELETE FROM " + GUARDED_PK + " WHERE v1 = 1");
++    }
++
++    /**
++     * An INSERT into the guarded table cannot be checked row by row against a policy that reads another table: it
++     * is refused, with the reason, rather than planned without the policy or failing in the planner.
++     */
++    @Test
++    public void testInsertUnderAPolicyThatReadsAnotherTableIsRefused() {
++        Throwable refused = Assertions.assertThrows(Throwable.class,
++                () -> planWithPolicies("INSERT INTO " + GUARDED + " VALUES (1, 1)"));
++
++        Assertions.assertTrue(refused instanceof ErrorReportException e
++                && e.getErrorCode() == ErrorCode.ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY,
++                String.valueOf(refused));
++    }
++
+     /**
+      * Off the copies, the statement is walked again under the lock once analyzed, for what analysis brought in. The
+      * policies it applied are in it by then, so the walk reaches the mapping table without asking the access
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
 new file mode 100644
-index 00000000..5e32f2d5
+index 0000000000..5e32f2d56e
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
 @@ -0,0 +1,91 @@
@@ -919,16 +1241,140 @@ index 00000000..5e32f2d5
 +        Assertions.assertTrue(explain.contains("id = 1"), explain);
 +    }
 +}
+diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java
+new file mode 100644
+index 0000000000..7b777592a1
+--- /dev/null
++++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java
+@@ -0,0 +1,115 @@
++// Copyright 2021-present StarRocks, Inc. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.starrocks.sql.plan;
++
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
++import com.starrocks.catalog.TableName;
++import com.starrocks.common.util.UUIDUtil;
++import com.starrocks.connector.iceberg.MockIcebergMetadata;
++import com.starrocks.sql.StatementPlanner;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.StatementBase;
++import com.starrocks.sql.ast.expression.Expr;
++import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
++import com.starrocks.sql.parser.SqlParser;
++import com.starrocks.thrift.TExplainLevel;
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
++
++import java.util.Map;
++
++/**
++ * An INSERT under a row access policy writes only rows its user may see (DmlTargetPolicyCheck): the plan checks
++ * every row it writes, as stored, against the policy.
++ */
++public class InsertUnderRowFilterPlanTest extends PlanTestBase {
++
++    @BeforeAll
++    public static void beforeClass() throws Exception {
++        PlanTestBase.beforeClass();
++        ConnectorPlanTestBase.mockCatalog(connectContext, MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME);
++    }
++
++    private static Expr expr(String sql) {
++        return SqlParser.parseSqlToExpr(sql, connectContext.getSessionVariable().getSqlMode());
++    }
++
++    /** The plan of `sql` with rowFilter on every table named `table`; marked as a client's statement or not. */
++    private static String plan(String sql, String table, Expr rowFilter, boolean marked) throws Exception {
++        connectContext.setQueryId(UUIDUtil.genUUID());
++        connectContext.setExecutionId(UUIDUtil.toTUniqueId(connectContext.getQueryId()));
++        connectContext.setDumpInfo(new QueryDumpInfo(connectContext));
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && table.equals(t.getTbl())))).thenReturn(rowFilter);
++            authorizer.when(() -> Authorizer.getColumnMaskingPolicy(Mockito.any(), Mockito.any(), Mockito.any()))
++                    .thenReturn(Map.of());
++            StatementBase statement = SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
++            if (marked) {
++                SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
++            }
++            return StatementPlanner.plan(statement, connectContext).getExplainString(TExplainLevel.NORMAL);
++        }
++    }
++
++    @Test
++    public void everyRowWrittenIsCheckedAgainstTheRowFilter() throws Exception {
++        String olap = plan("INSERT INTO t0 SELECT v4, v5, v6 FROM t1", "t0", expr("v2 = 1"), true);
++        String iceberg = plan("INSERT INTO iceberg0.unpartitioned_db.t0_v2 (id, data) VALUES (1, 'a')", "t0_v2",
++                expr("id = 1"), true);
++
++        Assertions.assertTrue(olap.contains("assert_true(coalesce("), olap);
++        Assertions.assertTrue(olap.contains("'Access denied; a row written into test.t0"), olap);
++        Assertions.assertTrue(iceberg.contains("assert_true(coalesce("), iceberg);
++    }
++
++    @Test
++    public void aColumnTheInsertLeavesOutIsCheckedWithItsDefault() throws Exception {
++        // v2 gets its default, NULL: the filter evaluates to NULL and the row is refused, as in Trino. The
++        // optimizer folds the check to a constant, still evaluated when the row is written.
++        String plan = plan("INSERT INTO t0 (v1) VALUES (1)", "t0", expr("v2 = 1"), true);
++
++        Assertions.assertTrue(plan.contains("assert_true(FALSE, 'Access denied; a row written into"), plan);
++    }
++
++    @Test
++    public void withoutAPolicyOrFromTheFeItselfNothingIsChecked() throws Exception {
++        String none = plan("INSERT INTO t0 SELECT v4, v5, v6 FROM t1", "t0", null, true);
++        String internal = plan("INSERT INTO t0 SELECT v4, v5, v6 FROM t1", "t0", expr("v2 = 1"), false);
++
++        Assertions.assertFalse(none.contains("assert_true"), none);
++        Assertions.assertFalse(internal.contains("assert_true"), internal);
++    }
++
++    @Test
++    public void aLambdaInThePolicyKeepsItsOwnArguments() throws Exception {
++        // x is the lambda's argument, not a column of t0.
++        String own = plan("INSERT INTO t0 SELECT v4, v5, v6 FROM t1", "t0",
++                expr("any_match(x -> x = v1, [1, 2])"), true);
++        // Here the argument is named v2, as a column of t0: in the lambda, v2 is the argument, the element of [v1].
++        String shadowing = plan("INSERT INTO t0 SELECT v4, v5, v6 FROM t1", "t0",
++                expr("any_match(v2 -> v2 = 1, [v1])"), true);
++
++        // v1 is written from t1.v4, slot 1; t0.v2 from t1.v5, slot 2.
++        Assertions.assertTrue(own.contains("assert_true(coalesce(any_match(array_map(<slot 4> -> "
++                + "CAST(<slot 4> AS BIGINT) = 1: v4, [1,2]))"), own);
++        Assertions.assertTrue(shadowing.contains("assert_true(coalesce(any_match(array_map(<slot 4> -> "
++                + "<slot 4> = 1, [1: v4]))"), shadowing);
++        Assertions.assertFalse(shadowing.contains("2: v5 = 1"), shadowing);
++    }
++}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 1046492c..c1a3d1bb 100644
+index 5ff74c88eb..178a272cf6 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-@@ -288,6 +288,8 @@ public enum ErrorCode {
+@@ -288,6 +288,11 @@ public enum ErrorCode {
              "Access denied; %s names no credentials of its own for its storage, so it would run with the cluster's " +
                      "own identity (instance profile, default credential chain, managed identity, keytab or " +
                      "configured keys), which needs the OPERATE privilege on SYSTEM"),
 +    ERR_ACCESS_DENIED_DML_UNDER_POLICY(5215, new byte[] {'4', '2', '0', '0', '0'},
 +            "Access denied; %s is not allowed on table %s because a %s policy on it applies to this user"),
++    ERR_ACCESS_DENIED_INSERT_UNDER_UNCHECKABLE_POLICY(5216, new byte[] {'4', '2', '0', '0', '0'},
++            "Access denied; INSERT is not allowed on table %s: the row access policy on it that applies to this user "
++                    + "cannot be checked on the rows an INSERT writes, as %s"),
  
      /**
       * 5300 - 5399: Lock and Transaction

@@ -1,8 +1,8 @@
-From 69148cf5382a846075baa3f838c24722de8e3acd Mon Sep 17 00:00:00 2001
+From f60fdcb9c183ce188513de07a4d7e3c1c12250dd Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:14:11 +0700
-Subject: [PATCH] Keep hidden columns hidden from * when a security policy
- rewrites a table
+Subject: [PATCH 03/17] Keep hidden columns hidden from * when a security
+ policy rewrites a table
 
 A row access or column masking policy rewrites the table into a subquery
 that selects every column of the base schema by name, including hidden ones
@@ -11,22 +11,23 @@ so `SELECT *` returned the hidden columns only for users under a policy: a
 different result shape per user, broken INSERT ... SELECT * and views over
 `SELECT *` for those users.
 
-The rewritten subquery now records the table's hidden column names and keeps
-those output fields invisible, so `*` skips them as it does on the table,
+The rewritten subquery now carries the table's hidden column names, given
+to its constructor and final as the rest of the AST, and keeps those output
+fields invisible, so `*` skips them as it does on the table,
 while a statement can still name them (an Iceberg DELETE reads _file and
 _pos through the same rewrite).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../SecurityPolicyRewriteRule.java            |  20 +++
- .../starrocks/sql/analyzer/QueryAnalyzer.java |   4 +-
- .../starrocks/sql/ast/SubqueryRelation.java   |  14 ++
+ .../starrocks/sql/analyzer/QueryAnalyzer.java |   6 +-
+ .../starrocks/sql/ast/SubqueryRelation.java   |  21 +++
  .../SecurityPolicyHiddenColumnTest.java       | 147 ++++++++++++++++++
- 4 files changed, 184 insertions(+), 1 deletion(-)
+ 4 files changed, 192 insertions(+), 2 deletions(-)
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 7f39aa4a..909335f6 100644
+index 7f39aa4acc..909335f6ef 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 @@ -34,6 +34,8 @@ import java.util.ArrayList;
@@ -62,14 +63,16 @@ index 7f39aa4a..909335f6 100644
 +    }
  }
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index 020cbff5..5ca8f408 100644
+index 020cbff5a1..cd6b5ef880 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-@@ -961,6 +961,7 @@ public class QueryAnalyzer {
+@@ -960,7 +960,8 @@ public class QueryAnalyzer {
+                     return r;
                  } else {
                      r.setNeedRewrittenByPolicy(false);
-                     SubqueryRelation subqueryRelation = new SubqueryRelation(policyRewriteQuery);
-+                    subqueryRelation.setHiddenColumnNames(SecurityPolicyRewriteRule.hiddenColumnNames(r));
+-                    SubqueryRelation subqueryRelation = new SubqueryRelation(policyRewriteQuery);
++                    SubqueryRelation subqueryRelation = new SubqueryRelation(policyRewriteQuery,
++                            SecurityPolicyRewriteRule.hiddenColumnNames(r));
  
                      // If an alias exists, rewrite the alias into subquery to ensure
                      // that the original expression can be resolved correctly.
@@ -85,10 +88,10 @@ index 020cbff5..5ca8f408 100644
              }
              Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
-index e9629fff..2d34e79d 100644
+index e9629fff7a..eaa68f98e4 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
-@@ -18,14 +18,20 @@ import com.starrocks.sql.analyzer.FieldId;
+@@ -18,22 +18,39 @@ import com.starrocks.sql.analyzer.FieldId;
  import com.starrocks.sql.ast.expression.Expr;
  import com.starrocks.sql.parser.NodePosition;
  
@@ -104,12 +107,31 @@ index e9629fff..2d34e79d 100644
  
 +    // Output columns that stay hidden from `*`, as they are in the relation this subquery replaces: the
 +    // hidden columns of a table that a security policy rewrote into a subquery (Iceberg's _file and _pos).
-+    private Set<String> hiddenColumnNames = Collections.emptySet();
++    private final Set<String> hiddenColumnNames;
 +
      public SubqueryRelation(QueryStatement queryStatement) {
          this(queryStatement, false, queryStatement.getPos());
      }
-@@ -45,6 +51,14 @@ public class SubqueryRelation extends QueryRelation {
+ 
++    /** A subquery that stands for a table: the table's hidden columns stay hidden from `*` (see the field). */
++    public SubqueryRelation(QueryStatement queryStatement, Set<String> hiddenColumnNames) {
++        this(queryStatement, false, queryStatement.getPos(), hiddenColumnNames);
++    }
++
+     public SubqueryRelation(QueryStatement queryStatement, boolean assertRows, NodePosition pos) {
++        this(queryStatement, assertRows, pos, Collections.emptySet());
++    }
++
++    private SubqueryRelation(QueryStatement queryStatement, boolean assertRows, NodePosition pos,
++                             Set<String> hiddenColumnNames) {
+         super(pos);
+         this.queryStatement = queryStatement;
+         this.assertRows = assertRows;
++        this.hiddenColumnNames = Collections.unmodifiableSet(hiddenColumnNames);
+         QueryRelation queryRelation = this.queryStatement.getQueryRelation();
+         // The order by is meaningless in subquery
+         if (!queryRelation.hasLimit()) {
+@@ -45,6 +62,10 @@ public class SubqueryRelation extends QueryRelation {
          return assertRows;
      }
  
@@ -117,16 +139,12 @@ index e9629fff..2d34e79d 100644
 +        return hiddenColumnNames;
 +    }
 +
-+    public void setHiddenColumnNames(Set<String> hiddenColumnNames) {
-+        this.hiddenColumnNames = hiddenColumnNames;
-+    }
-+
      @Override
      public Map<Expr, FieldId> getColumnReferences() {
          return queryStatement.getQueryRelation().getColumnReferences();
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 new file mode 100644
-index 00000000..8392301e
+index 0000000000..8392301e55
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 @@ -0,0 +1,147 @@

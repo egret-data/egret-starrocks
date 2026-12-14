@@ -1,8 +1,8 @@
-From d679c0818e3e8c6ec1436b15c4d7a4b248014e23 Mon Sep 17 00:00:00 2001
+From 5f2079a7ad0dc86c9b9e01c7a36eb42f87ff392a Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:54:10 +0700
-Subject: [PATCH] Apply security policies to HTTP SQL and Arrow Flight SQL
- queries
+Subject: [PATCH 04/17] Apply security policies to HTTP SQL and Arrow Flight
+ SQL queries
 
 The MySQL protocol marks every relation of a statement so the analyzer
 applies column masking and row access policies to it. The FE's HTTP SQL API
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 909335f6..572f5635 100644
+index 909335f6ef..572f56353b 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 @@ -19,11 +19,13 @@ import com.starrocks.catalog.TableName;
@@ -66,7 +66,7 @@ index 909335f6..572f5635 100644
          if (relation instanceof TableRelation && ((TableRelation) relation).isSyncMVQuery()) {
              return null;
 diff --git a/fe/fe-core/src/main/java/com/starrocks/http/HttpConnectProcessor.java b/fe/fe-core/src/main/java/com/starrocks/http/HttpConnectProcessor.java
-index a590cece..05c80ccf 100644
+index a590cece11..05c80ccfcd 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/http/HttpConnectProcessor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/http/HttpConnectProcessor.java
 @@ -33,6 +33,7 @@
@@ -86,7 +86,7 @@ index a590cece..05c80ccf 100644
          executor = new StmtExecutor(ctx, parsedStmt);
          ctx.setExecutor(executor);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlConnectProcessor.java b/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlConnectProcessor.java
-index 6f505865..207a8dee 100644
+index 6f5058650b..207a8dee9e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlConnectProcessor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlConnectProcessor.java
 @@ -14,6 +14,7 @@
@@ -106,7 +106,7 @@ index 6f505865..207a8dee 100644
      }
  
 diff --git a/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlServiceImpl.java b/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlServiceImpl.java
-index 3eb0b5ac..d1bc8ae7 100644
+index 3eb0b5ac06..d1bc8ae783 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlServiceImpl.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/service/arrow/flight/sql/ArrowFlightSqlServiceImpl.java
 @@ -22,6 +22,7 @@ import com.google.common.collect.Maps;
@@ -127,7 +127,7 @@ index 3eb0b5ac..d1bc8ae7 100644
  
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
 new file mode 100644
-index 00000000..ab468594
+index 0000000000..ab4685944e
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
 @@ -0,0 +1,82 @@

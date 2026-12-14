@@ -1,0 +1,170 @@
+From 6422fd4f749c8a1a6030cd8b4a9f56108861384d Mon Sep 17 00:00:00 2001
+From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
+Date: Mon, 14 Dec 2026 19:19:29 +0700
+Subject: [PATCH 15/17] Apply row access and column masking policies to the
+ queries of user variables
+
+SET @v = (SELECT email FROM t) read t without the user's masks and row
+filters, and SELECT @v then returned the value in the clear; the same
+with a SET_USER_VARIABLE hint, whose queries run before the statement.
+markRelationsForRewrite did not reach either: the AST traversal does not
+enter a SET statement, and a hint is not part of the statement tree. It
+now marks the expression of every user variable a SET or a hint sets.
+SetStmtAnalyzer builds the query it runs around that expression as is,
+so the marks reach the analyzer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../SecurityPolicyRewriteRule.java            | 35 +++++++++++++++-
+ .../SecurityPolicyMarkRelationsTest.java      | 40 ++++++++++++++++++-
+ 2 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+index b5ec8bb411..9ec296de26 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
++++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
+@@ -22,6 +22,7 @@ import com.starrocks.sql.analyzer.AnalyzerUtils;
+ import com.starrocks.sql.analyzer.Authorizer;
+ import com.starrocks.sql.ast.AstTraverser;
+ import com.starrocks.sql.ast.DeleteStmt;
++import com.starrocks.sql.ast.HintNode;
+ import com.starrocks.sql.ast.InsertStmt;
+ import com.starrocks.sql.ast.MergeIntoStmt;
+ import com.starrocks.sql.ast.MergeWhenClause;
+@@ -33,12 +34,16 @@ import com.starrocks.sql.ast.Relation;
+ import com.starrocks.sql.ast.SelectList;
+ import com.starrocks.sql.ast.SelectListItem;
+ import com.starrocks.sql.ast.SelectRelation;
++import com.starrocks.sql.ast.SetListItem;
++import com.starrocks.sql.ast.SetStmt;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.ast.TableRelation;
+ import com.starrocks.sql.ast.UpdateStmt;
++import com.starrocks.sql.ast.UserVariable;
+ import com.starrocks.sql.ast.ViewRelation;
+ import com.starrocks.sql.ast.expression.Expr;
+ import com.starrocks.sql.ast.expression.SlotRef;
++import com.starrocks.sql.ast.expression.UserVariableHint;
+ import com.starrocks.sql.parser.NodePosition;
+ 
+ import java.util.ArrayList;
+@@ -65,7 +70,16 @@ public class SecurityPolicyRewriteRule {
+      * that is not marked is read without any mask or row filter.
+      */
+     public static void markRelationsForRewrite(StatementBase statement) {
+-        new PolicyRelationMarker().visit(statement);
++        PolicyRelationMarker marker = new PolicyRelationMarker();
++        marker.visit(statement);
++        // A SET_USER_VARIABLE hint runs its queries before the statement, apart from it (StmtExecutor).
++        if (statement.getAllQueryScopeHints() != null) {
++            for (HintNode hint : statement.getAllQueryScopeHints()) {
++                if (hint instanceof UserVariableHint userVariableHint) {
++                    userVariableHint.getUserVariables().values().forEach(marker::visitUserVariable);
++                }
++            }
++        }
+     }
+ 
+     /**
+@@ -89,6 +103,25 @@ public class SecurityPolicyRewriteRule {
+             return null;
+         }
+ 
++        /**
++         * SET @v = (SELECT ...): SetExecutor runs the query of a user variable, which the default traversal does not
++         * reach, and the value it reads is the user's to SELECT @v afterwards.
++         */
++        @Override
++        public Void visitSetStatement(SetStmt statement, Void context) {
++            for (SetListItem item : statement.getSetListItems()) {
++                if (item instanceof UserVariable userVariable) {
++                    visitUserVariable(userVariable);
++                }
++            }
++            return null;
++        }
++
++        private void visitUserVariable(UserVariable userVariable) {
++            // SetStmtAnalyzer.calcuteUserVariable builds the query it runs around this expression, as is.
++            visitIfPresent(userVariable.getUnevaluatedExpression());
++        }
++
+         @Override
+         public Void visitInsertStatement(InsertStmt statement, Void context) {
+             // The query an INSERT writes is analyzed as is: the default traversal marks its relations.
+diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
+index ab4685944e..a3c5446950 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyMarkRelationsTest.java
+@@ -16,9 +16,13 @@ package com.starrocks.authorization;
+ 
+ import com.starrocks.qe.SessionVariable;
+ import com.starrocks.sql.ast.AstTraverser;
++import com.starrocks.sql.ast.ParseNode;
+ import com.starrocks.sql.ast.Relation;
++import com.starrocks.sql.ast.SetStmt;
+ import com.starrocks.sql.ast.StatementBase;
+ import com.starrocks.sql.ast.TableRelation;
++import com.starrocks.sql.ast.UserVariable;
++import com.starrocks.sql.ast.expression.UserVariableHint;
+ import com.starrocks.sql.parser.SqlParser;
+ import org.junit.jupiter.api.Assertions;
+ import org.junit.jupiter.api.Test;
+@@ -33,7 +37,7 @@ import java.util.List;
+  */
+ public class SecurityPolicyMarkRelationsTest {
+ 
+-    private static List<TableRelation> tables(StatementBase stmt) {
++    private static List<TableRelation> tables(ParseNode node) {
+         List<TableRelation> out = new ArrayList<>();
+         new AstTraverser<Void, Void>() {
+             @Override
+@@ -41,7 +45,7 @@ public class SecurityPolicyMarkRelationsTest {
+                 out.add(relation);
+                 return null;
+             }
+-        }.visit(stmt);
++        }.visit(node);
+         return out;
+     }
+ 
+@@ -79,4 +83,36 @@ public class SecurityPolicyMarkRelationsTest {
+         Assertions.assertTrue(tables.stream().anyMatch(t -> t.getName().getTbl().equals("source")));
+         Assertions.assertTrue(tables.stream().allMatch(Relation::isNeedRewrittenByPolicy));
+     }
++
++    /** The query of SET @v = (SELECT ...) runs apart from the statement: its value is the user's to read. */
++    @Test
++    public void marksTheQueryOfAUserVariable() {
++        StatementBase stmt = SqlParser.parse("SET @v = (SELECT email FROM orders WHERE id = 1), @w = 1",
++                new SessionVariable()).get(0);
++
++        SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
++        List<TableRelation> tables = tables(((UserVariable) ((SetStmt) stmt).getSetListItems().get(0))
++                .getUnevaluatedExpression());
++
++        Assertions.assertEquals(1, tables.size());
++        Assertions.assertTrue(tables.get(0).isNeedRewrittenByPolicy());
++    }
++
++    /** As SET, for the user variables a SET_USER_VARIABLE hint sets before the statement runs. */
++    @Test
++    public void marksTheQueryOfAUserVariableHint() {
++        StatementBase stmt = SqlParser.parse(
++                "SELECT /*+ SET_USER_VARIABLE(@v = (SELECT email FROM orders WHERE id = 1)) */ @v",
++                new SessionVariable()).get(0);
++
++        SecurityPolicyRewriteRule.markRelationsForRewrite(stmt);
++        List<TableRelation> tables = new ArrayList<>();
++        stmt.getAllQueryScopeHints().stream()
++                .filter(h -> h instanceof UserVariableHint)
++                .flatMap(h -> ((UserVariableHint) h).getUserVariables().values().stream())
++                .forEach(v -> tables.addAll(tables(v.getUnevaluatedExpression())));
++
++        Assertions.assertEquals(1, tables.size());
++        Assertions.assertTrue(tables.get(0).isNeedRewrittenByPolicy());
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+

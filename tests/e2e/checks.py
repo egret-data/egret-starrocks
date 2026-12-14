@@ -11,7 +11,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I does not put the script's directory on the path
 import sqlpaths  # noqa: E402
-from sqlpaths import DENIED, binary, flight, http, run, sql_prepare, text  # noqa: E402,F401
+from sqlpaths import DENIED, binary, flight, http, query_dump, run, sql_prepare, text  # noqa: E402,F401
 
 sqlpaths.configure(*sys.argv[1:4])
 
@@ -92,6 +92,13 @@ CHECKS = [
      lambda: text("eve", "SELECT snapshot_id FROM ice.sales.`orders$snapshots`"), DENIED),
     ("bob orders$files (masked, filtered)", "0001",
      lambda: text("bob", "SELECT lower_bounds, upper_bounds FROM ice.sales.`orders$files`"), DENIED),
+    ("bob orders$snapshots (filtered: summary counts rows)", "0001",
+     lambda: text("bob", "SELECT snapshot_id, summary FROM ice.sales.`orders$snapshots`"), DENIED),
+    # A time travel needs the snapshot ids: history and refs hold nothing of the rows, and stay readable.
+    ("bob orders$history (filtered)", "guard",
+     lambda: text("bob", "SELECT snapshot_id FROM ice.sales.`orders$history`"), nonempty),
+    ("bob orders$refs (filtered)", "guard",
+     lambda: text("bob", "SELECT name FROM ice.sales.`orders$refs`"), nonempty),
     # SELECT * has the table's own columns for every user: a policy rewrite must not add _file and _pos.
     ("alice SELECT * orders", "-",
      lambda: text("alice", "SELECT * FROM ice.sales.orders ORDER BY id"), ORDERS_ALL),
@@ -120,13 +127,17 @@ CHECKS = [
     ("eve SHOW CREATE CATALOG ice", "0005", lambda: text("eve", "SHOW CREATE CATALOG ice"), DENIED),
     ("bob SHOW CREATE CATALOG ice (has grants in it)", "guard",
      lambda: text("bob", "SHOW CREATE CATALOG ice"), nonempty),
-    # FILES() reads object storage with no table privilege, mask or row filter.
-    ("eve FILES() on orders' data files", "0006",
-     lambda: text("eve", f"SELECT * FROM {FILES_ORDERS}"), DENIED),
-    ("bob FILES() on orders' data files", "0006",
-     lambda: text("bob", f"SELECT * FROM {FILES_ORDERS}"), DENIED),
-    ("root FILES() (OPERATE on SYSTEM)", "guard",
-     lambda: text("root", f"SELECT count(*) FROM {FILES_ORDERS}"), [(4,)]),
+    # FILES() reads object storage with no table privilege, mask or row filter. Without the user's own keys it
+    # runs with the cluster's identity (on a cloud node, the node's role): that needs OPERATE on SYSTEM. With
+    # them, it reaches nothing the user could not reach with any other client.
+    ("eve FILES(), no keys", "0006",
+     lambda: text("eve", f"SELECT * FROM {FILES_ORDERS.replace(S3, S3_NO_KEYS)}"), DENIED),
+    ("bob FILES(), instance profile", "0006",
+     lambda: text("bob", f"SELECT * FROM {FILES_ORDERS.replace(S3, S3_PROFILE)}"), DENIED),
+    ("eve FILES(), own keys", "guard",
+     lambda: text("eve", f"SELECT count(*) FROM {FILES_ORDERS}"), [(4,)]),
+    ("root FILES(), no keys (OPERATE on SYSTEM)", "guard",
+     lambda: text("root", f"SELECT count(*) FROM {FILES_ORDERS.replace(S3, S3_NO_KEYS)}"), not_refused),
     # EXPLAIN COSTS prints the whole table's column statistics (min, max, NDV), which a row filter does not narrow.
     ("bob EXPLAIN COSTS orders (filtered)", "0008",
      lambda: text("bob", "EXPLAIN COSTS SELECT id, region FROM ice.sales.orders"), DENIED),
@@ -171,6 +182,33 @@ CHECKS = [
      lambda: text("mallory", "CREATE MATERIALIZED VIEW demo.m_mv DISTRIBUTED BY HASH(id) REFRESH MANUAL "
                              "PROPERTIES ('replication_num' = '1') AS SELECT id, phone FROM demo.customers"),
      DENIED),
+    # A user variable's query runs apart from the statement that sets it; its value is then the user's to read.
+    # The CAST keeps the masked NULL a VARCHAR: a variable cannot hold a bare NULL_TYPE (MASK_NULL's type).
+    ("bob SET @v = (SELECT phone FROM customers)", "0015",
+     lambda: text("bob", "SELECT @v",
+                  ["SET @v = (SELECT CAST(phone AS VARCHAR) FROM default_catalog.demo.customers WHERE id = 1)"]),
+     [(None,)]),
+    ("bob SET_USER_VARIABLE hint, max(id) customers (filtered)", "0015",
+     lambda: text("bob", "SELECT /*+ SET_USER_VARIABLE(@m = (SELECT max(id) FROM default_catalog.demo.customers)) */ @m"),
+     [(1,)]),
+    ("alice SET @v = (SELECT phone FROM customers)", "guard",
+     lambda: text("alice", "SELECT @v", ["SET @v = (SELECT phone FROM default_catalog.demo.customers WHERE id = 1)"]),
+     [("010-1111-2222",)]),
+    # The query dump carries the column statistics of every row, as EXPLAIN COSTS does.
+    ("bob /api/query_dump customers (filtered)", "0008",
+     lambda: query_dump("bob", "default_catalog.demo", "SELECT id FROM customers"), DENIED),
+    ("alice /api/query_dump customers (no policy)", "guard",
+     lambda: query_dump("alice", "default_catalog.demo", "SELECT id FROM customers"),
+     lambda r: isinstance(r, dict) and "column_statistics" in r),
+    # Reads of a table's rows that no query rewrite reaches: an export job and a synchronous materialized view.
+    ("mallory EXPORT customers (filtered)", "0016",
+     lambda: text("mallory", "EXPORT TABLE demo.customers TO 's3://warehouse/probe/m_export_%d/' WITH BROKER (%s)"
+                  % (RUN_ID, S3.replace(chr(34), chr(39)))), DENIED),
+    ("bob SELECT customers_by_grade [_SYNC_MV_] (filtered)", "0016",
+     lambda: text("bob", "SELECT * FROM default_catalog.demo.customers_by_grade [_SYNC_MV_]"), DENIED),
+    ("alice SELECT customers_by_grade [_SYNC_MV_] (no policy)", "guard",
+     lambda: text("alice", "SELECT * FROM default_catalog.demo.customers_by_grade [_SYNC_MV_] ORDER BY 1"),
+     nonempty),
     # Not a security check: a filter on a mixed-case PostgreSQL column (stored as `"TradingDate"`) is pushed down
     # with the column quoted once, not as ""TradingDate"" (zero-length delimited identifier).
     ("root JDBC pg filter = on mixed-case column", "0012",

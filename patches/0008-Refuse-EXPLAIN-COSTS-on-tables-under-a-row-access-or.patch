@@ -1,8 +1,8 @@
-From 64e5335af8866614c83fe5e6959ec7ca0b41e0cd Mon Sep 17 00:00:00 2001
+From f1fab68a54e0b972552d2097b240a4d61e012656 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH] Refuse EXPLAIN COSTS on tables under a row access or masking
- policy
+Subject: [PATCH 08/17] Refuse EXPLAIN COSTS on tables under a row access or
+ masking policy
 
 EXPLAIN COSTS prints the optimizer's column statistics of every table a
 statement reads: minimum, maximum, null fraction and distinct count over
@@ -15,22 +15,33 @@ masking policy applies to the user on any table the statement reads,
 through views and CTEs too. The other EXPLAIN levels print no column
 statistics and stay allowed.
 
+The same statistics reached the user two other ways, both closed: the
+plan a profile embeds when enable_explain_in_profile is set (printed at
+the COSTS level) now leaves them out when the statement reads a table
+under a policy, and the query dump of the HTTP API (/api/query_dump),
+which planned the query without the user's policies and returned the
+statistics of every table it reads, now marks the query for the policy
+rewrite and is refused (403) when it reads a table under a policy.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../ExplainCostsPolicyCheck.java              |  54 ++++++++
+ .../ExplainCostsPolicyCheck.java              |  70 +++++++++
+ .../java/com/starrocks/qe/StmtExecutor.java   |   7 +-
  .../sql/analyzer/AuthorizerStmtVisitor.java   |   2 +
- .../ExplainCostsPolicyCheckTest.java          | 129 ++++++++++++++++++
+ .../sql/optimizer/dump/QueryDumper.java       |  11 ++
+ .../ExplainCostsPolicyCheckTest.java          | 148 ++++++++++++++++++
+ .../sql/optimizer/QueryDumperTest.java        |  24 +++
  .../java/com/starrocks/common/ErrorCode.java  |   3 +
- 4 files changed, 188 insertions(+)
+ 7 files changed, 264 insertions(+), 1 deletion(-)
  create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
 new file mode 100644
-index 00000000..c1bf3efb
+index 0000000000..b9a1ff65f7
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,70 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -70,8 +81,24 @@ index 00000000..c1bf3efb
 +        if (!statement.isExplain() || statement.getExplainLevel() != StatementBase.ExplainLevel.COSTS) {
 +            return;
 +        }
-+        if (context == null || context.getCurrentUserIdentity() == null) {
-+            return;
++        TableName table = firstTableUnderPolicy(statement, context);
++        if (table != null) {
++            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_EXPLAIN_COSTS_UNDER_POLICY, table.toString());
++        }
++    }
++
++    /**
++     * Whether the statement reads a table that a row access or column masking policy applies to for this user.
++     * The other places that print the same column statistics ask it: the plan a profile embeds
++     * ({@code enable_explain_in_profile}) and the query dump of the HTTP API.
++     */
++    public static boolean readsTableUnderPolicy(StatementBase statement, ConnectContext context) {
++        return firstTableUnderPolicy(statement, context) != null;
++    }
++
++    private static TableName firstTableUnderPolicy(StatementBase statement, ConnectContext context) {
++        if (statement == null || context == null || context.getCurrentUserIdentity() == null) {
++            return null;
 +        }
 +        for (TableName name : AnalyzerUtils.collectAllTable(statement).keySet()) {
 +            TableName table = new TableName(
@@ -79,14 +106,39 @@ index 00000000..c1bf3efb
 +                    name.getDb() == null ? context.getDatabase() : name.getDb(),
 +                    name.getTbl());
 +            if (ColumnPrivilege.isRestrictedByPolicy(context, table)) {
-+                throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_EXPLAIN_COSTS_UNDER_POLICY,
-+                        table.toString());
++                return table;
 +            }
 +        }
++        return null;
 +    }
 +}
+diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
+index 9472a9f268..6b99622793 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
++++ b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
+@@ -47,6 +47,7 @@ import com.starrocks.alter.reshard.presplit.InsertPreSplitHook;
+ import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
+ import com.starrocks.alter.reshard.presplit.PreSplitProfile;
+ import com.starrocks.authorization.AccessDeniedException;
++import com.starrocks.authorization.ExplainCostsPolicyCheck;
+ import com.starrocks.authorization.ObjectType;
+ import com.starrocks.authorization.PrivilegeException;
+ import com.starrocks.authorization.PrivilegeType;
+@@ -1824,7 +1825,11 @@ public class StmtExecutor {
+             try {
+                 sv.setEnableDesensitizeExplain(forceDesensitize);
+                 context.setExplainForProfile(true);
+-                explainPlan = plan.getExplainString(TExplainLevel.COSTS);
++                // COSTS prints column statistics collected over every row, which a row filter or a mask on a
++                // table the statement reads does not narrow (ExplainCostsPolicyCheck): print the plan without them.
++                TExplainLevel level = ExplainCostsPolicyCheck.readsTableUnderPolicy(parsedStmt, context)
++                        ? TExplainLevel.VERBOSE : TExplainLevel.COSTS;
++                explainPlan = plan.getExplainString(level);
+             } finally {
+                 context.setExplainForProfile(false);
+                 sv.setEnableDesensitizeExplain(prevDesensitize);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index b010a03a..86f8ee29 100644
+index b010a03a38..86f8ee290c 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
@@ -105,12 +157,47 @@ index b010a03a..86f8ee29 100644
      }
  
      // --------------------------------- Query Statement -------------------------------------
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java b/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
+index 0ff8c972ca..076c0bcb5a 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
+@@ -16,6 +16,8 @@ package com.starrocks.sql.optimizer.dump;
+ 
+ import com.google.gson.Gson;
+ import com.google.gson.GsonBuilder;
++import com.starrocks.authorization.ExplainCostsPolicyCheck;
++import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Database;
+ import com.starrocks.common.Pair;
+ import com.starrocks.persist.gson.GsonUtils;
+@@ -86,12 +88,21 @@ public class QueryDumper {
+             StatementBase parsedStmt;
+             try {
+                 parsedStmt = SqlParser.parse(query, context.getSessionVariable()).get(0);
++                // The user's query, planned as the MySQL protocol plans it: under their masks and row filters.
++                SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
+                 StmtExecutor executor = new StmtExecutor(context, parsedStmt);
+                 executor.execute();
+             } catch (Exception e) {
+                 LOG.warn("execute query failed. ", e);
+                 return Pair.create(HttpResponseStatus.BAD_REQUEST, "execute query failed. " + e.getMessage());
+             }
++            // A dump carries the column statistics of every table the query reads, collected over every row: a row
++            // filter or a mask does not narrow them. Refused as EXPLAIN COSTS is (ExplainCostsPolicyCheck).
++            if (ExplainCostsPolicyCheck.readsTableUnderPolicy(parsedStmt, context)) {
++                return Pair.create(HttpResponseStatus.FORBIDDEN, "Access denied; the query reads a table that a " +
++                        "row access or column masking policy applies to for this user, and a query dump carries the " +
++                        "column statistics of all its rows");
++            }
+ 
+             DumpInfo dumpInfo = context.getDumpInfo();
+             if (dumpInfo != null) {
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 new file mode 100644
-index 00000000..443d2279
+index 0000000000..4e4cb4d905
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,148 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -239,9 +326,80 @@ index 00000000..443d2279
 +        Assertions.assertNull(none);
 +        Assertions.assertNull(other);
 +    }
++
++    /** The plan a profile embeds (enable_explain_in_profile) and a query dump ask the same question. */
++    @Test
++    public void tellsWhetherAStatementReadsATableUnderAPolicy() {
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && "customers".equals(t.getTbl()))))
++                    .thenReturn(expr("id = 1"));
++            StatementBase underPolicy = SqlParser.parse("SELECT o.id FROM db_ecp.other o JOIN db_ecp.v_customers c " +
++                    "ON o.id = c.id", connectContext.getSessionVariable()).get(0);
++            StatementBase free = SqlParser.parse("SELECT id FROM db_ecp.other",
++                    connectContext.getSessionVariable()).get(0);
++            Analyzer.analyze(underPolicy, connectContext);
++            Analyzer.analyze(free, connectContext);
++
++            Assertions.assertTrue(ExplainCostsPolicyCheck.readsTableUnderPolicy(underPolicy, connectContext));
++            Assertions.assertFalse(ExplainCostsPolicyCheck.readsTableUnderPolicy(free, connectContext));
++        }
++    }
 +}
+diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
+index fd0fed24b1..f99b1df5e4 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
+@@ -14,9 +14,12 @@
+ 
+ package com.starrocks.sql.optimizer;
+ 
++import com.starrocks.catalog.TableName;
+ import com.starrocks.common.Pair;
+ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.server.GlobalStateMgr;
++import com.starrocks.sql.analyzer.Authorizer;
++import com.starrocks.sql.ast.expression.BoolLiteral;
+ import com.starrocks.sql.optimizer.dump.DumpInfo;
+ import com.starrocks.sql.optimizer.dump.QueryDumper;
+ import com.starrocks.sql.plan.PlanTestBase;
+@@ -27,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
+ import org.junit.jupiter.api.BeforeAll;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++import org.mockito.Mockito;
+ 
+ import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
+ import static org.assertj.core.api.Assertions.assertThat;
+@@ -102,6 +107,25 @@ public class QueryDumperTest extends PlanTestBase {
+         assertThat(statusAndRes.second).isEqualTo("Database [default_catalog.no-db] does not exists");
+     }
+ 
++    /**
++     * A dump carries the column statistics of every row of t0, which a row filter or a mask on it does not narrow:
++     * a user under one is refused it, as EXPLAIN COSTS is.
++     */
++    @Test
++    public void testDumpQueryRefusedUnderAPolicy() {
++        try (MockedStatic<Authorizer> authorizer = Mockito.mockStatic(Authorizer.class, Mockito.CALLS_REAL_METHODS)) {
++            authorizer.when(() -> Authorizer.getRowAccessPolicy(Mockito.any(),
++                    Mockito.argThat((TableName t) -> t != null && "t0".equals(t.getTbl()))))
++                    .thenReturn(new BoolLiteral(true));
++
++            Pair<HttpResponseStatus, String> statusAndRes =
++                    QueryDumper.dumpQuery("default_catalog", "test", "select count(v1) from t0", false);
++
++            assertThat(statusAndRes.first).isEqualTo(HttpResponseStatus.FORBIDDEN);
++            assertThat(statusAndRes.second).doesNotContain("column_statistics");
++        }
++    }
++
+     @Test
+     public void testDumpQuerySuccess() {
+         {
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 2c4e0605..b9cf5751 100644
+index 2c4e0605b0..b9cf57518a 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -281,6 +281,9 @@ public enum ErrorCode {

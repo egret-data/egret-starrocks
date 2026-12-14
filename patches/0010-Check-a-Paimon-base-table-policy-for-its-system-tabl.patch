@@ -1,21 +1,27 @@
-From 9bbaa710ec719cfd2f1dfc95e0d642c65ce7b97f Mon Sep 17 00:00:00 2001
+From 04f7d4111a7899f3ecc38ff2d6ae39ea81a7e871 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Thu, 12 Nov 2026 19:46:28 +0700
-Subject: [PATCH] Check a Paimon base-table policy for its system tables
+Subject: [PATCH 10/17] Check a Paimon base-table policy for its system tables
 
 A Paimon system table (t$files, t$snapshots, t$partitions, ...) is a PaimonTable, not a
 MetadataTable, so patch 0001's refuse-under-policy check never reaches it. Refuse it to a
 user whom a row access or column masking policy on the base table applies to, reusing 0001's
 isRestrictedByPolicy and ERR_ACCESS_DENIED_METADATA_TABLE_UNDER_POLICY. No base-SELECT check:
 Paimon system tables are already authorised by name.
+
+A branch (t$branch_b1) is no system table, but is resolved under a name of
+its own too, which Ranger knows no policy for: the policies on t did not
+apply to the rows of its branches. It is refused the same way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../authorization/ColumnPrivilege.java        |  34 ++++
- .../ColumnPrivilegePaimonSystemTableTest.java | 172 ++++++++++++++++++
- 2 files changed, 206 insertions(+)
+ .../authorization/ColumnPrivilege.java        |  39 ++++
+ .../ColumnPrivilegePaimonSystemTableTest.java | 196 ++++++++++++++++++
+ 2 files changed, 235 insertions(+)
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index ef72637e..dd8dfbda 100644
+index 813003c5e0..8aabfb8fd3 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 @@ -17,6 +17,7 @@ package com.starrocks.authorization;
@@ -26,7 +32,7 @@ index ef72637e..dd8dfbda 100644
  import com.starrocks.catalog.Table;
  import com.starrocks.catalog.TableName;
  import com.starrocks.catalog.View;
-@@ -54,6 +55,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
+@@ -55,6 +56,7 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
  import com.starrocks.sql.optimizer.transformer.TransformerContext;
  import org.apache.logging.log4j.LogManager;
  import org.apache.logging.log4j.Logger;
@@ -34,11 +40,11 @@ index ef72637e..dd8dfbda 100644
  
  import java.util.HashMap;
  import java.util.HashSet;
-@@ -86,6 +88,11 @@ public class ColumnPrivilege {
+@@ -87,6 +89,11 @@ public class ColumnPrivilege {
                  continue;
              }
  
-+            if (table instanceof PaimonTable paimonTable && isPaimonSystemTable(paimonTable)) {
++            if (table instanceof PaimonTable paimonTable && readsThroughBaseTable(paimonTable)) {
 +                refusePaimonSystemTableUnderPolicy(context, tableName, paimonTable);
 +                continue;
 +            }
@@ -46,9 +52,9 @@ index ef72637e..dd8dfbda 100644
              if (table instanceof SystemTable && ((SystemTable) table).requireOperatePrivilege()) {
                  try {
                      Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-@@ -234,6 +241,33 @@ public class ColumnPrivilege {
-         }
-     }
+@@ -246,6 +253,38 @@ public class ColumnPrivilege {
+     static final Set<MetadataTableType> CARRIES_NO_ROW_DATA = Set.of(MetadataTableType.HISTORY,
+             MetadataTableType.REFS, MetadataTableType.METADATA_LOG_ENTRIES, MetadataTableType.PROPERTIES);
  
 +    /**
 +     * A Paimon system table ({@code t$files}, {@code t$snapshots}, {@code t$partitions}, ...) is resolved by the
@@ -57,9 +63,14 @@ index ef72637e..dd8dfbda 100644
 +     * only the policy refusal patch 0001 gives a native metadata table: a user whom a row access policy or a
 +     * column masking policy on the base table {@code t} applies to cannot read it, because those policies cannot
 +     * be applied to the file-level statistics, partition values and paths the system table exposes.
++     *
++     * <p>A branch ({@code t$branch_b1}) is no system table, but it is also resolved under a name of its own: the
++     * rows of branch b1 of t, which Ranger knows no policy for, so the policies on t did not apply to them. It is
++     * refused the same way.
 +     */
-+    private static boolean isPaimonSystemTable(PaimonTable table) {
-+        return new Identifier(table.getCatalogDBName(), table.getCatalogTableName()).isSystemTable();
++    static boolean readsThroughBaseTable(PaimonTable table) {
++        Identifier identifier = new Identifier(table.getCatalogDBName(), table.getCatalogTableName());
++        return identifier.isSystemTable() || identifier.getBranchName() != null;
 +    }
 +
 +    public static void refusePaimonSystemTableUnderPolicy(ConnectContext context, TableName tableName,
@@ -82,10 +93,10 @@ index ef72637e..dd8dfbda 100644
       * table. A copy of the table's data (a metadata table's statistics, a materialized view) cannot carry either
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 new file mode 100644
-index 00000000..4f15cdb3
+index 0000000000..1e12397ffc
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,196 @@
 +// Copyright 2021-present StarRocks, Inc. All rights reserved.
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -168,6 +179,16 @@ index 00000000..4f15cdb3
 +
 +    /** A PaimonTable that answers only the two name getters the check reads. */
 +    private static class FakePaimonSystemTable extends PaimonTable {
++        private final String name;
++
++        FakePaimonSystemTable() {
++            this("t1$files");
++        }
++
++        FakePaimonSystemTable(String name) {
++            this.name = name;
++        }
++
 +        @Override
 +        public String getCatalogName() {
 +            return CATALOG;
@@ -180,7 +201,7 @@ index 00000000..4f15cdb3
 +
 +        @Override
 +        public String getCatalogTableName() {
-+            return "t1$files";
++            return name;
 +        }
 +    }
 +
@@ -256,6 +277,20 @@ index 00000000..4f15cdb3
 +        ctx.setMetadataContext(true);
 +        Assertions.assertDoesNotThrow(() ->
 +                ColumnPrivilege.refusePaimonSystemTableUnderPolicy(ctx, systemTableName(), new FakePaimonSystemTable()));
++    }
++
++    /** A branch is read under a name Ranger knows no policy for: it goes through the base table's, as t$files. */
++    @Test
++    public void testABranchReadsThroughItsBaseTable() {
++        Assertions.assertTrue(ColumnPrivilege.readsThroughBaseTable(new FakePaimonSystemTable("t1$branch_b1")));
++        Assertions.assertTrue(ColumnPrivilege.readsThroughBaseTable(new FakePaimonSystemTable("t1$branch_b1$files")));
++        Assertions.assertTrue(ColumnPrivilege.readsThroughBaseTable(new FakePaimonSystemTable("t1$files")));
++        Assertions.assertFalse(ColumnPrivilege.readsThroughBaseTable(new FakePaimonSystemTable("t1")));
++
++        controller.rowAccessPolicy = new BoolLiteral(false);
++        ErrorCode code = errorCodeOf(() -> ColumnPrivilege.refusePaimonSystemTableUnderPolicy(ctx,
++                new TableName(CATALOG, "db", "t1$branch_b1"), new FakePaimonSystemTable("t1$branch_b1")));
++        Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_METADATA_TABLE_UNDER_POLICY, code);
 +    }
 +}
 -- 

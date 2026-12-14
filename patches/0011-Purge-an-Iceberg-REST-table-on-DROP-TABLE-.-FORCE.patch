@@ -1,7 +1,7 @@
-From e2dbef453c0f2c8cf8513d871fb5c928e2a5d8d1 Mon Sep 17 00:00:00 2001
+From 720f00feb76e76afc97d832e9f413b6c39e60fc0 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Fri, 27 Nov 2026 15:00:44 +0700
-Subject: [PATCH] Purge an Iceberg REST table on DROP TABLE ... FORCE
+Subject: [PATCH 11/17] Purge an Iceberg REST table on DROP TABLE ... FORCE
 
 IcebergRESTCatalog#dropTable ignored its purge argument and always called
 RESTSessionCatalog#dropTable, so DROP TABLE ... FORCE sent DELETE .../tables/<t>
@@ -9,18 +9,21 @@ without purgeRequested=true. A REST catalog server (Polaris, ...) then removed o
 the catalog entry and every data, manifest and metadata file stayed in object
 storage. Call RESTSessionCatalog#purgeTable when purge is requested. A plain DROP
 TABLE is unchanged. A server that refuses the purge (Polaris without
-drop-with-purge enabled) now fails the statement with its message and keeps the
-table, instead of silently orphaning its files.
+drop-with-purge enabled) now fails the statement and keeps the table, instead of
+silently orphaning its files; the error carries the server's reason, as
+"Failed to purge table using REST Catalog: <reason>".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../iceberg/rest/IcebergRESTCatalog.java      |  8 ++-
- .../iceberg/IcebergRESTCatalogTest.java       | 52 +++++++++++++++++++
- 2 files changed, 58 insertions(+), 2 deletions(-)
+ .../iceberg/rest/IcebergRESTCatalog.java      | 16 ++++--
+ .../iceberg/IcebergRESTCatalogTest.java       | 56 ++++++++++++++++++-
+ 2 files changed, 67 insertions(+), 5 deletions(-)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
-index f0c9cc91..ec231e9a 100644
+index f0c9cc91e6..b7fbce2e6a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
-@@ -392,9 +392,13 @@ public class IcebergRESTCatalog implements IcebergCatalog {
+@@ -392,12 +392,20 @@ public class IcebergRESTCatalog implements IcebergCatalog {
  
      @Override
      public boolean dropTable(ConnectContext context, String dbName, String tableName, boolean purge) {
@@ -34,10 +37,19 @@ index f0c9cc91..ec231e9a 100644
 +                    ? delegate.get().purgeTable(buildContext(context), identifier)
 +                    : delegate.get().dropTable(buildContext(context), identifier));
          } catch (RESTException re) {
-             LOG.error("Failed to drop table using REST Catalog, for dbName {} tableName {}", dbName, tableName, re);
-             throw new StarRocksConnectorException("Failed to drop table using REST Catalog", re);
+-            LOG.error("Failed to drop table using REST Catalog, for dbName {} tableName {}", dbName, tableName, re);
+-            throw new StarRocksConnectorException("Failed to drop table using REST Catalog", re);
++            LOG.error("Failed to {} table using REST Catalog, for dbName {} tableName {}",
++                    purge ? "purge" : "drop", dbName, tableName, re);
++            // The server's reason reaches the client: a catalog can refuse a purge (Polaris without
++            // DROP_WITH_PURGE_ENABLED) where it would accept a drop, and the user must see why.
++            throw new StarRocksConnectorException("Failed to %s table using REST Catalog: %s",
++                    purge ? "purge" : "drop", re.getMessage());
+         }
+     }
+ 
 diff --git a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
-index 6d12f628..9985881b 100644
+index 6d12f62849..8124aab1b2 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
 @@ -45,6 +45,7 @@ import mockit.Expectations;
@@ -48,7 +60,17 @@ index 6d12f628..9985881b 100644
  import org.apache.hadoop.conf.Configuration;
  import org.apache.iceberg.Schema;
  import org.apache.iceberg.catalog.Namespace;
-@@ -798,4 +799,55 @@ public class IcebergRESTCatalogTest {
+@@ -735,7 +736,8 @@ public class IcebergRESTCatalogTest {
+                 result = new RESTException("access denied");
+             }
+         };
+-        ExceptionChecker.expectThrowsWithMsg(StarRocksConnectorException.class, "Failed to drop table using REST Catalog",
++        ExceptionChecker.expectThrowsWithMsg(StarRocksConnectorException.class,
++                "Failed to drop table using REST Catalog: access denied",
+                 () -> icebergRESTCatalog.dropTable(connectContext, "db", "tbl", false));
+ 
+         // renameTable - line 348
+@@ -798,4 +800,56 @@ public class IcebergRESTCatalogTest {
              GlobalStateMgr.destroyCheckpoint();
          }
      }
@@ -100,7 +122,8 @@ index 6d12f628..9985881b 100644
 +                result = new RESTException("purge is not enabled");
 +            }
 +        };
-+        ExceptionChecker.expectThrowsWithMsg(StarRocksConnectorException.class, "Failed to drop table using REST Catalog",
++        ExceptionChecker.expectThrowsWithMsg(StarRocksConnectorException.class,
++                "Failed to purge table using REST Catalog: purge is not enabled",
 +                () -> icebergRESTCatalog.dropTable(connectContext, "db", "tbl", true));
 +    }
  }

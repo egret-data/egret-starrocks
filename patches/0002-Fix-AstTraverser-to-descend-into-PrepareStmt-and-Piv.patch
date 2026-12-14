@@ -1,7 +1,7 @@
-From b603313c479b7097b8c20bb6247e15daa31b5615 Mon Sep 17 00:00:00 2001
+From b2e184f212811f6674d883d0a5e0acfdcb9b75fd Mon Sep 17 00:00:00 2001
 From: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.com>
 Date: Fri, 28 Aug 2026 22:23:29 -0400
-Subject: [PATCH] Fix AstTraverser to descend into PrepareStmt and
+Subject: [PATCH 02/17] Fix AstTraverser to descend into PrepareStmt and
  PivotRelation for security policies (#78176)
 
 Signed-off-by: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.com>
@@ -11,7 +11,7 @@ Signed-off-by: Karteek Yadavilli <21700785+thedataengineer@users.noreply.github.
  2 files changed, 56 insertions(+)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
-index 907e161e..c09a9edf 100644
+index 907e161e7c..c09a9edf43 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/AstTraverser.java
 @@ -28,6 +28,14 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
@@ -45,7 +45,7 @@ index 907e161e..c09a9edf 100644
  
      @Override
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
-index e0e566be..fb3b00c2 100644
+index e0e566bebc..fb3b00c28e 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ranger/RangerInterfaceTest.java
 @@ -1074,4 +1074,44 @@ public class RangerInterfaceTest {
