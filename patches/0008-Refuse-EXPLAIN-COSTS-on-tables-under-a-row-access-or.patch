@@ -1,8 +1,8 @@
-From f1fab68a54e0b972552d2097b240a4d61e012656 Mon Sep 17 00:00:00 2001
+From f6d5f7b9c01ad5e0eedd518226bdaaf2e06cf946 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH 08/17] Refuse EXPLAIN COSTS on tables under a row access or
- masking policy
+Subject: [PATCH] Refuse EXPLAIN COSTS on tables under a row access or masking
+ policy
 
 EXPLAIN COSTS prints the optimizer's column statistics of every table a
 statement reads: minimum, maximum, null fraction and distinct count over
@@ -38,7 +38,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
 new file mode 100644
-index 0000000000..b9a1ff65f7
+index 00000000..b9a1ff65
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ExplainCostsPolicyCheck.java
 @@ -0,0 +1,70 @@
@@ -113,10 +113,10 @@ index 0000000000..b9a1ff65f7
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
-index 9472a9f268..6b99622793 100644
+index 6d6344eb..1cbdcd4e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
-@@ -47,6 +47,7 @@ import com.starrocks.alter.reshard.presplit.InsertPreSplitHook;
+@@ -48,6 +48,7 @@ import com.starrocks.alter.reshard.presplit.InsertPreSplitHook;
  import com.starrocks.alter.reshard.presplit.PreSplitEstimates;
  import com.starrocks.alter.reshard.presplit.PreSplitProfile;
  import com.starrocks.authorization.AccessDeniedException;
@@ -124,7 +124,7 @@ index 9472a9f268..6b99622793 100644
  import com.starrocks.authorization.ObjectType;
  import com.starrocks.authorization.PrivilegeException;
  import com.starrocks.authorization.PrivilegeType;
-@@ -1824,7 +1825,11 @@ public class StmtExecutor {
+@@ -1861,7 +1862,11 @@ public class StmtExecutor {
              try {
                  sv.setEnableDesensitizeExplain(forceDesensitize);
                  context.setExplainForProfile(true);
@@ -138,7 +138,7 @@ index 9472a9f268..6b99622793 100644
                  context.setExplainForProfile(false);
                  sv.setEnableDesensitizeExplain(prevDesensitize);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index b010a03a38..86f8ee290c 100644
+index e7ec31b7..09a6a4c2 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
@@ -149,7 +149,7 @@ index b010a03a38..86f8ee290c 100644
  import com.starrocks.authorization.ObjectType;
  import com.starrocks.authorization.PrivilegeBuiltinConstants;
  import com.starrocks.authorization.PrivilegeException;
-@@ -296,6 +297,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -299,6 +300,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      public void check(StatementBase statement, ConnectContext context) {
          visit(statement, context);
@@ -158,7 +158,7 @@ index b010a03a38..86f8ee290c 100644
  
      // --------------------------------- Query Statement -------------------------------------
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java b/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
-index 0ff8c972ca..076c0bcb5a 100644
+index 0ff8c972..076c0bcb 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/dump/QueryDumper.java
 @@ -16,6 +16,8 @@ package com.starrocks.sql.optimizer.dump;
@@ -194,7 +194,7 @@ index 0ff8c972ca..076c0bcb5a 100644
              if (dumpInfo != null) {
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 new file mode 100644
-index 0000000000..4e4cb4d905
+index 00000000..4e4cb4d9
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ExplainCostsPolicyCheckTest.java
 @@ -0,0 +1,148 @@
@@ -347,7 +347,7 @@ index 0000000000..4e4cb4d905
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
-index fd0fed24b1..f99b1df5e4 100644
+index fd0fed24..f99b1df5 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/optimizer/QueryDumperTest.java
 @@ -14,9 +14,12 @@
@@ -399,7 +399,7 @@ index fd0fed24b1..f99b1df5e4 100644
      public void testDumpQuerySuccess() {
          {
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 2c4e0605b0..b9cf57518a 100644
+index f9c5ccd1..4a195128 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -281,6 +281,9 @@ public enum ErrorCode {
@@ -413,5 +413,5 @@ index 2c4e0605b0..b9cf57518a 100644
      /**
       * 5300 - 5399: Lock and Transaction
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

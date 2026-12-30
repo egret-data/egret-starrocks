@@ -1,0 +1,200 @@
+From 2caa649c08d266cb8bf3a7cb2a190dc32157fd3d Mon Sep 17 00:00:00 2001
+From: Hoang Quoc Viet <hoangquocvietbk2.13@gmail.com>
+Date: Wed, 30 Dec 2026 18:38:28 +0700
+Subject: [PATCH] Never fail the load of an Iceberg table because its cache
+ entry cannot be weighed
+
+Caffeine weighs a table cache entry inside the load: an exception from the
+weigher fails the statement that asked for the table, although the table
+loaded fine. A commit in another session changed a list the weigher was
+walking, and getTable failed with "Failed to get iceberg table" and a
+ConcurrentModificationException (egret-data/egret-starrocks#15).
+
+StarRocks 4.2.1 has the other half of the fix (StarRocks/starrocks#82416): an
+entry is charged only for the metadata it owns, so the walk no longer reaches
+state shared with other tables. This keeps the guard: a walk that fails
+charges the entry its shallow size and logs a warning.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../iceberg/CachingIcebergCatalog.java        | 23 ++++-
+ .../iceberg/CachingIcebergCatalogTest.java    | 96 +++++++++++++++++++
+ 2 files changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/CachingIcebergCatalog.java b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/CachingIcebergCatalog.java
+index 296c6013..9ccd2e11 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/CachingIcebergCatalog.java
++++ b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/CachingIcebergCatalog.java
+@@ -889,7 +889,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
+ 
+ 
+     private int weighTableEntry(IcebergTableName key, Table table) {
+-        long size = Estimator.estimate(key) + weighPrivateTableState(table);
++        long size = weighTableSafely(key, table);
+         if (size > Integer.MAX_VALUE) {
+             LOG.warn("Table cache entry size for key {} is too large: {} bytes", key, size);
+             return Integer.MAX_VALUE;
+@@ -897,6 +897,25 @@ public class CachingIcebergCatalog implements IcebergCatalog {
+         return (int) size;
+     }
+ 
++    /**
++     * The weight of a table cache entry, which never throws. Caffeine weighs an entry inside the load, in
++     * {@code computeIfAbsent}: an exception from the weigher fails the load, and so the statement that asked for the
++     * table, although the table loaded fine. The walk reads objects other threads may change while it runs -- a
++     * commit on another table changed a list it was iterating, and {@code getTable} failed with "Failed to get
++     * iceberg table" and a ConcurrentModificationException. A memory estimate is not worth a failed statement: when
++     * the walk fails, the entry is charged its own footprint, as a table that cannot be weighed is.
++     */
++    @VisibleForTesting
++    long weighTableSafely(IcebergTableName key, Table table) {
++        try {
++            return Estimator.estimate(key) + weighPrivateTableState(table);
++        } catch (RuntimeException e) {
++            LOG.warn("Failed to weigh the table cache entry {}.{}.{}, charging its shallow size instead",
++                    catalogName, key.dbName, key.tableName, e);
++            return Estimator.shallow(key) + Estimator.shallow(table);
++        }
++    }
++
+     // Charge an entry only for the metadata it exclusively owns, which is what evicting it actually
+     // frees. Walking the whole table instead reaches the TableOperations, and from there the objects
+     // the catalog shares across all of its tables -- the Hadoop configuration, the metastore client
+@@ -1002,7 +1021,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
+     private long estimateTableCacheSize() {
+         long size = 0;
+         for (Map.Entry<IcebergTableName, Table> entry : tables.asMap().entrySet()) {
+-            size += Estimator.estimate(entry.getKey()) + weighPrivateTableState(entry.getValue());
++            size += weighTableSafely(entry.getKey(), entry.getValue());
+         }
+         return size;
+     }
+diff --git a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/CachingIcebergCatalogTest.java b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/CachingIcebergCatalogTest.java
+index 5d7dcd34..8e1084be 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/CachingIcebergCatalogTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/CachingIcebergCatalogTest.java
+@@ -28,6 +28,7 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
+ import com.starrocks.connector.exception.StarRocksConnectorException;
+ import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
+ import com.starrocks.connector.iceberg.rest.IcebergRESTCatalog;
++import com.starrocks.memory.estimate.Estimator;
+ import com.starrocks.mysql.MysqlCommand;
+ import com.starrocks.qe.ConnectContext;
+ import com.starrocks.qe.SessionVariable;
+@@ -57,6 +58,8 @@ import org.apache.iceberg.catalog.Namespace;
+ import org.apache.iceberg.catalog.TableIdentifier;
+ import org.apache.iceberg.inmemory.InMemoryCatalog;
+ import org.apache.iceberg.io.CloseableIterable;
++import org.apache.iceberg.io.FileIO;
++import org.apache.iceberg.io.LocationProvider;
+ import org.apache.iceberg.types.Types;
+ import org.junit.jupiter.api.Assertions;
+ import org.junit.jupiter.api.BeforeAll;
+@@ -65,6 +68,7 @@ import org.mockito.MockedStatic;
+ import org.mockito.Mockito;
+ 
+ import java.util.ArrayList;
++import java.util.ConcurrentModificationException;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -1657,4 +1661,96 @@ public class CachingIcebergCatalogTest {
+             es.shutdownNow();
+         }
+     }
++
++    /** Table operations that, like a REST catalog's, hold state the catalog shares with its other tables. */
++    private static final class SharedStateTableOperations implements TableOperations {
++        static final int SHARED_STATE_BYTES = 8 << 20;
++        // Stands for what a REST catalog's operations reach: its HTTP client, auth session and listeners, shared
++        // by every table of the catalog and changed by other sessions while a table is weighed.
++        private final byte[] sharedState = new byte[SHARED_STATE_BYTES];
++
++        @Override
++        public TableMetadata current() {
++            return null;
++        }
++
++        @Override
++        public TableMetadata refresh() {
++            return null;
++        }
++
++        @Override
++        public void commit(TableMetadata base, TableMetadata metadata) {
++        }
++
++        @Override
++        public FileIO io() {
++            return null;
++        }
++
++        @Override
++        public String metadataFileLocation(String fileName) {
++            return fileName;
++        }
++
++        @Override
++        public LocationProvider locationProvider() {
++            return null;
++        }
++    }
++
++    /**
++     * egret-starrocks#15: weighing a table walked the whole Table, into the objects its TableOperations shares with
++     * the catalog's other tables; a commit in another session changed a list in there during the walk, and the
++     * ConcurrentModificationException failed the load ("Failed to get iceberg table"). The table cache now weighs
++     * only the metadata the entry owns: the walk no longer reaches the shared state, which is not charged either.
++     */
++    @Test
++    public void testTableEntryDoesNotWalkStateItSharesWithOtherTables(@Mocked IcebergCatalog icebergCatalog) {
++        Table nativeTable = new BaseTable(new SharedStateTableOperations(), "db.test");
++        new Expectations() {
++            {
++                icebergCatalog.getTable(connectContext, "db", "test");
++                result = nativeTable;
++                minTimes = 1;
++            }
++        };
++        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
++                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
++
++        Table loaded = cachingIcebergCatalog.getTable(connectContext, "db", "test");
++        long weight = cachingIcebergCatalog.weighTableSafely(new IcebergTableName("db", "test"), nativeTable);
++
++        // Walking the whole table, as the weigher did, reaches the shared state.
++        Assertions.assertTrue(Estimator.estimate(nativeTable) >= SharedStateTableOperations.SHARED_STATE_BYTES);
++        Assertions.assertSame(nativeTable, loaded);
++        Assertions.assertTrue(weight > 0 && weight < SharedStateTableOperations.SHARED_STATE_BYTES / 8, "" + weight);
++    }
++
++    /** Whatever the walk meets, weighing an entry does not fail its load: the entry is charged its shallow size. */
++    @Test
++    public void testTableLoadsWhenItsWeightCannotBeEstimated(@Mocked IcebergCatalog icebergCatalog) {
++        Table nativeTable = createBaseTableWithManifests(1, 1);
++        new Expectations() {
++            {
++                icebergCatalog.getTable(connectContext, "db", "test");
++                result = nativeTable;
++                minTimes = 1;
++            }
++        };
++        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
++                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
++
++        try (MockedStatic<Estimator> estimator = Mockito.mockStatic(Estimator.class, Mockito.CALLS_REAL_METHODS)) {
++            estimator.when(() -> Estimator.estimate(Mockito.any(IcebergTableName.class)))
++                    .thenThrow(new ConcurrentModificationException());
++
++            Table loaded = cachingIcebergCatalog.getTable(connectContext, "db", "test");
++            long weight = cachingIcebergCatalog.weighTableSafely(new IcebergTableName("db", "test"), nativeTable);
++
++            Assertions.assertSame(nativeTable, loaded);
++            Assertions.assertEquals(Estimator.shallow(new IcebergTableName("db", "test")) + Estimator.shallow(nativeTable),
++                    weight);
++        }
++    }
+ }
+-- 
+2.53.0
+

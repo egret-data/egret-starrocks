@@ -1,7 +1,7 @@
-From 04f7d4111a7899f3ecc38ff2d6ae39ea81a7e871 Mon Sep 17 00:00:00 2001
+From c4c061484375e5c638d6cee750ab2d040e30fb42 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Thu, 12 Nov 2026 19:46:28 +0700
-Subject: [PATCH 10/17] Check a Paimon base-table policy for its system tables
+Subject: [PATCH] Check a Paimon base-table policy for its system tables
 
 A Paimon system table (t$files, t$snapshots, t$partitions, ...) is a PaimonTable, not a
 MetadataTable, so patch 0001's refuse-under-policy check never reaches it. Refuse it to a
@@ -21,7 +21,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
-index 813003c5e0..8aabfb8fd3 100644
+index d206bdf7..cb89149a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ColumnPrivilege.java
 @@ -17,6 +17,7 @@ package com.starrocks.authorization;
@@ -52,7 +52,7 @@ index 813003c5e0..8aabfb8fd3 100644
              if (table instanceof SystemTable && ((SystemTable) table).requireOperatePrivilege()) {
                  try {
                      Authorizer.checkSystemAction(context, PrivilegeType.OPERATE);
-@@ -246,6 +253,38 @@ public class ColumnPrivilege {
+@@ -267,6 +274,38 @@ public class ColumnPrivilege {
      static final Set<MetadataTableType> CARRIES_NO_ROW_DATA = Set.of(MetadataTableType.HISTORY,
              MetadataTableType.REFS, MetadataTableType.METADATA_LOG_ENTRIES, MetadataTableType.PROPERTIES);
  
@@ -93,7 +93,7 @@ index 813003c5e0..8aabfb8fd3 100644
       * table. A copy of the table's data (a metadata table's statistics, a materialized view) cannot carry either
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 new file mode 100644
-index 0000000000..1e12397ffc
+index 00000000..1e12397f
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ColumnPrivilegePaimonSystemTableTest.java
 @@ -0,0 +1,196 @@
@@ -294,5 +294,5 @@ index 0000000000..1e12397ffc
 +    }
 +}
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

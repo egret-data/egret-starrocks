@@ -1,7 +1,7 @@
-From 08cad64c5a41d7a697e8866977d6cc2f2aa45cbb Mon Sep 17 00:00:00 2001
+From 0e9637b535c2254cd36d1788dc7a6b9980047b4b Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 14 Dec 2026 19:10:20 +0700
-Subject: [PATCH 13/17] Apply row access and column masking policies to INSERT,
+Subject: [PATCH] Apply row access and column masking policies to INSERT,
  UPDATE, DELETE and MERGE INTO
 
 MERGE INTO, UPDATE and DELETE were analyzed without the user's column
@@ -47,9 +47,7 @@ Upstream: StarRocks/starrocks#86939 (error codes 5210 and 5211 there).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../authorization/DmlTargetPolicyCheck.java   | 173 +++++++++
- .../SecurityPolicyRewriteRule.java            | 111 +++++-
- .../com/starrocks/qe/ConnectProcessor.java    |  19 +-
- .../scheduler/SqlTaskRunProcessor.java        |  11 +-
+ .../SecurityPolicyRewriteRule.java            | 116 +++++-
  .../java/com/starrocks/sql/DeletePlanner.java |   7 +-
  .../java/com/starrocks/sql/InsertPlanner.java |  54 +++
  .../sql/analyzer/AuthorizerStmtVisitor.java   |   2 +
@@ -60,7 +58,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../IcebergDeleteUnderRowFilterPlanTest.java  |  91 +++++
  .../plan/InsertUnderRowFilterPlanTest.java    | 115 ++++++
  .../java/com/starrocks/common/ErrorCode.java  |   5 +
- 14 files changed, 941 insertions(+), 44 deletions(-)
+ 12 files changed, 941 insertions(+), 19 deletions(-)
  create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
@@ -68,7 +66,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
 new file mode 100644
-index 0000000000..58c2048162
+index 00000000..58c20481
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/DmlTargetPolicyCheck.java
 @@ -0,0 +1,173 @@
@@ -246,7 +244,7 @@ index 0000000000..58c2048162
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 572f56353b..b5ec8bb411 100644
+index b786815a..b5ec8bb4 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 @@ -14,12 +14,20 @@
@@ -278,7 +276,7 @@ index 572f56353b..b5ec8bb411 100644
  import com.starrocks.sql.ast.ViewRelation;
  import com.starrocks.sql.ast.expression.Expr;
  import com.starrocks.sql.ast.expression.SlotRef;
-@@ -41,19 +50,109 @@ import java.util.TreeSet;
+@@ -41,14 +50,109 @@ import java.util.TreeSet;
  import java.util.stream.Collectors;
  
  public class SecurityPolicyRewriteRule {
@@ -291,11 +289,11 @@ index 572f56353b..b5ec8bb411 100644
 +    private static final Set<StatementBase> DML_TARGETS_UNDER_POLICY =
 +            Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
 +
-     /**
-      * Marks every relation of a user statement so the analyzer applies the column masking and row access
-      * policies to it. Every entry point that runs a user's SQL must call this before analysis: a relation
-      * that is not marked is read without any mask or row filter.
-      */
++    /**
++     * Marks every relation of a user statement so the analyzer applies the column masking and row access
++     * policies to it. Every entry point that runs a user's SQL must call this before analysis: a relation
++     * that is not marked is read without any mask or row filter.
++     */
      public static void markRelationsForRewrite(StatementBase statement) {
 -        new AstTraverser<Void, Void>() {
 -            @Override
@@ -375,15 +373,15 @@ index 572f56353b..b5ec8bb411 100644
 +                        }
 +                    }
 +                }
-             }
--        }.visit(statement);
++            }
 +            return super.visitMergeIntoStatement(statement, context);
 +        }
 +
 +        private void visitIfPresent(ParseNode node) {
 +            if (node != null) {
 +                visit(node);
-+            }
+             }
+-        }.visit(statement);
 +        }
 +
 +        private void visitAll(List<? extends ParseNode> nodes) {
@@ -394,97 +392,8 @@ index 572f56353b..b5ec8bb411 100644
      }
  
      public static QueryStatement buildView(ConnectContext context, Relation relation, TableName tableName) {
-diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
-index a47e078e1a..c2cf552bc1 100644
---- a/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
-+++ b/fe/fe-core/src/main/java/com/starrocks/qe/ConnectProcessor.java
-@@ -40,6 +40,7 @@ import com.starrocks.authentication.AuthenticationException;
- import com.starrocks.authentication.AuthenticationProvider;
- import com.starrocks.authentication.UserIdentityUtils;
- import com.starrocks.authentication.UserProperty;
-+import com.starrocks.authorization.SecurityPolicyRewriteRule;
- import com.starrocks.catalog.Column;
- import com.starrocks.catalog.Database;
- import com.starrocks.catalog.Table;
-@@ -81,13 +82,11 @@ import com.starrocks.service.FrontendOptions;
- import com.starrocks.sql.analyzer.AnalyzerUtils;
- import com.starrocks.sql.analyzer.AstToSQLBuilder;
- import com.starrocks.sql.analyzer.SemanticException;
--import com.starrocks.sql.ast.AstTraverser;
- import com.starrocks.sql.ast.DmlStmt;
- import com.starrocks.sql.ast.ExecuteStmt;
- import com.starrocks.sql.ast.OriginStatement;
- import com.starrocks.sql.ast.PrepareStmt;
- import com.starrocks.sql.ast.QueryStatement;
--import com.starrocks.sql.ast.Relation;
- import com.starrocks.sql.ast.SetStmt;
- import com.starrocks.sql.ast.StatementBase;
- import com.starrocks.sql.ast.expression.Expr;
-@@ -653,13 +652,7 @@ public class ConnectProcessor {
-             ctx.setExecutor(executor);
- 
-             //Build View SQL without Policy Rewrite
--            new AstTraverser<Void, Void>() {
--                @Override
--                public Void visitRelation(Relation relation, Void context) {
--                    relation.setNeedRewrittenByPolicy(true);
--                    return null;
--                }
--            }.visit(parsedStmt);
-+            SecurityPolicyRewriteRule.markRelationsForRewrite(parsedStmt);
- 
-             if (ctx.getQueryDetail() == null) {
-                 executor.addRunningQueryDetail(parsedStmt);
-@@ -1446,13 +1439,7 @@ public class ConnectProcessor {
-             ctx.setMultiStmt(stmts.size() > 1);
-             StatementBase statement = stmts.get(idx);
-             //Build View SQL without Policy Rewrite
--            new AstTraverser<Void, Void>() {
--                @Override
--                public Void visitRelation(Relation relation, Void context) {
--                    relation.setNeedRewrittenByPolicy(true);
--                    return null;
--                }
--            }.visit(statement);
-+            SecurityPolicyRewriteRule.markRelationsForRewrite(statement);
-             statement.setOrigStmt(new OriginStatement(request.getSql(), idx));
- 
-             executor = doProxyExecute(result, request, statement, requestFE);
-diff --git a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
-index f90ba369ae..04cb4436a2 100644
---- a/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
-+++ b/fe/fe-core/src/main/java/com/starrocks/scheduler/SqlTaskRunProcessor.java
-@@ -14,12 +14,11 @@
- 
- package com.starrocks.scheduler;
- 
-+import com.starrocks.authorization.SecurityPolicyRewriteRule;
- import com.starrocks.common.profile.Tracers;
- import com.starrocks.qe.ConnectContext;
- import com.starrocks.qe.StmtExecutor;
--import com.starrocks.sql.ast.AstTraverser;
- import com.starrocks.sql.ast.OriginStatement;
--import com.starrocks.sql.ast.Relation;
- import com.starrocks.sql.ast.StatementBase;
- import com.starrocks.sql.parser.SqlParser;
- import org.apache.logging.log4j.LogManager;
-@@ -50,13 +49,7 @@ public class SqlTaskRunProcessor extends BaseTaskRunProcessor {
-             StatementBase sqlStmt = SqlParser.parse(context.getDefinition(), ctx.getSessionVariable()).get(0);
-             sqlStmt.setOrigStmt(new OriginStatement(context.getDefinition(), 0));
-             //Build View SQL without Policy Rewrite
--            new AstTraverser<Void, Void>() {
--                @Override
--                public Void visitRelation(Relation relation, Void context) {
--                    relation.setNeedRewrittenByPolicy(true);
--                    return null;
--                }
--            }.visit(sqlStmt);
-+            SecurityPolicyRewriteRule.markRelationsForRewrite(sqlStmt);
- 
-             executor = StmtExecutor.newInternalExecutor(ctx, sqlStmt);
-             ctx.setExecutor(executor);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
-index 2a9502c10e..08ceeea000 100644
+index fed94638..91f3fa33 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/DeletePlanner.java
 @@ -44,7 +44,9 @@ import com.starrocks.server.GlobalStateMgr;
@@ -497,7 +406,7 @@ index 2a9502c10e..08ceeea000 100644
  import com.starrocks.sql.ast.expression.Expr;
  import com.starrocks.sql.optimizer.OptExpression;
  import com.starrocks.sql.optimizer.Optimizer;
-@@ -102,8 +104,11 @@ public class DeletePlanner {
+@@ -104,8 +106,11 @@ public class DeletePlanner {
              // Extract predicate from logical plan. A metadata delete commits to the main branch. The first filter is
              // the predicate on the target only when the target is the only relation: with USING or WITH it can be a
              // join condition or a filter inside a CTE.
@@ -511,7 +420,7 @@ index 2a9502c10e..08ceeea000 100644
                      ? extractPredicateFromOptExpression(logicalPlan.getRoot()) : null;
              if (predicate != null && connectorMetadata.isPresent()) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
-index ec6033cee4..a4abd0d8c9 100644
+index 9419c096..91c6bed8 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/InsertPlanner.java
 @@ -21,9 +21,12 @@ import com.google.common.collect.Lists;
@@ -527,7 +436,7 @@ index ec6033cee4..a4abd0d8c9 100644
  import com.starrocks.catalog.HiveTable;
  import com.starrocks.catalog.IcebergTable;
  import com.starrocks.catalog.MaterializedIndexMeta;
-@@ -36,6 +39,7 @@ import com.starrocks.catalog.TableName;
+@@ -39,6 +42,7 @@ import com.starrocks.catalog.TableName;
  import com.starrocks.common.Config;
  import com.starrocks.common.ErrorCode;
  import com.starrocks.common.ErrorReport;
@@ -535,7 +444,7 @@ index ec6033cee4..a4abd0d8c9 100644
  import com.starrocks.common.Pair;
  import com.starrocks.common.StarRocksException;
  import com.starrocks.common.profile.Timer;
-@@ -57,6 +61,7 @@ import com.starrocks.qe.ConnectContext;
+@@ -65,6 +69,7 @@ import com.starrocks.qe.ConnectContext;
  import com.starrocks.qe.SessionVariable;
  import com.starrocks.server.GlobalStateMgr;
  import com.starrocks.sql.analyzer.AnalyzeState;
@@ -543,7 +452,7 @@ index ec6033cee4..a4abd0d8c9 100644
  import com.starrocks.sql.analyzer.ExpressionAnalyzer;
  import com.starrocks.sql.analyzer.Field;
  import com.starrocks.sql.analyzer.PlannerMetaLocker;
-@@ -71,10 +76,12 @@ import com.starrocks.sql.ast.SelectListItem;
+@@ -79,10 +84,12 @@ import com.starrocks.sql.ast.SelectListItem;
  import com.starrocks.sql.ast.SelectRelation;
  import com.starrocks.sql.ast.TableRef;
  import com.starrocks.sql.ast.ValuesRelation;
@@ -556,7 +465,7 @@ index ec6033cee4..a4abd0d8c9 100644
  import com.starrocks.sql.ast.expression.LiteralExpr;
  import com.starrocks.sql.ast.expression.NullLiteral;
  import com.starrocks.sql.ast.expression.SlotRef;
-@@ -458,6 +465,9 @@ public class InsertPlanner {
+@@ -541,6 +548,9 @@ public class InsertPlanner {
          optExprBuilder =
                  castOutputColumnsTypeToTargetColumns(columnRefFactory, insertStmt, outputColumns, optExprBuilder);
  
@@ -566,7 +475,7 @@ index ec6033cee4..a4abd0d8c9 100644
          //8. Optimize logical plan and build physical plan
          logicalPlan = new LogicalPlan(optExprBuilder, outputColumns, logicalPlan.getCorrelation());
  
-@@ -897,6 +907,50 @@ public class InsertPlanner {
+@@ -1001,6 +1011,50 @@ public class InsertPlanner {
          return logicalPlan.getRootBuilder().withNewRoot(new LogicalProjectOperator(new HashMap<>(columnRefMap)));
      }
  
@@ -618,7 +527,7 @@ index ec6033cee4..a4abd0d8c9 100644
                                                  List<ColumnRefOperator> outputColumns, OptExprBuilder root,
                                                  ConnectContext session) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 197dce2e0e..bf2eaf814b 100644
+index 5a7022a6..db2d3f28 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
@@ -629,7 +538,7 @@ index 197dce2e0e..bf2eaf814b 100644
  import com.starrocks.authorization.ExplainCostsPolicyCheck;
  import com.starrocks.authorization.ObjectType;
  import com.starrocks.authorization.PrivilegeBuiltinConstants;
-@@ -302,6 +303,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -305,6 +306,7 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
      public void check(StatementBase statement, ConnectContext context) {
          visit(statement, context);
          ExplainCostsPolicyCheck.check(statement, context);
@@ -638,7 +547,7 @@ index 197dce2e0e..bf2eaf814b 100644
  
      // --------------------------------- Query Statement -------------------------------------
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
-index 03e7c6d2e0..b8d7b28f53 100644
+index 675ec2b2..221cd1ea 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/DeleteAnalyzer.java
 @@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
@@ -649,7 +558,7 @@ index 03e7c6d2e0..b8d7b28f53 100644
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.IcebergTable;
  import com.starrocks.catalog.MaterializedView;
-@@ -260,6 +261,9 @@ public class DeleteAnalyzer {
+@@ -262,6 +263,9 @@ public class DeleteAnalyzer {
          // Create table relation with WHERE predicate
          TableRelation tableRelation = new TableRelation(tableName);
          AnalyzerUtils.setIcebergWriteBranch(tableRelation, table, deleteStatement.getTargetBranch());
@@ -659,7 +568,7 @@ index 03e7c6d2e0..b8d7b28f53 100644
          Relation relation = tableRelation;
          if (deleteStatement.getUsingRelations() != null) {
              for (Relation r : deleteStatement.getUsingRelations()) {
-@@ -346,7 +350,10 @@ public class DeleteAnalyzer {
+@@ -354,7 +358,10 @@ public class DeleteAnalyzer {
              throw new SemanticException("analyze delete failed", e);
          }
  
@@ -672,7 +581,7 @@ index 03e7c6d2e0..b8d7b28f53 100644
              for (Relation r : deleteStatement.getUsingRelations()) {
                  relation = new JoinRelation(null, relation, r, null, false);
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
-index b55054cf47..f0e10b0c69 100644
+index 0eb6883c..1ce908fc 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/PlannerMetaLocker.java
 @@ -15,6 +15,7 @@ package com.starrocks.sql.analyzer;
@@ -683,7 +592,7 @@ index b55054cf47..f0e10b0c69 100644
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.Database;
  import com.starrocks.catalog.InternalCatalog;
-@@ -529,6 +530,14 @@ public class PlannerMetaLocker implements AutoCloseable {
+@@ -605,6 +606,14 @@ public class PlannerMetaLocker implements AutoCloseable {
              TableName tableName = TableName.fromTableRef(tableRef);
              Pair<Database, Table> dbAndTable = resolveTable(session, tableName);
              put(dbAndTable);
@@ -700,7 +609,7 @@ index b55054cf47..f0e10b0c69 100644
              visitRawDmlClauses(node.getCommonTableExpressions(), node.getUsingRelations(),
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
 new file mode 100644
-index 0000000000..4798c49db4
+index 00000000..4798c49d
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/DmlTargetPolicyCheckTest.java
 @@ -0,0 +1,336 @@
@@ -1041,13 +950,13 @@ index 0000000000..4798c49db4
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
-index 98f8b3e3a5..71439d0176 100644
+index 94ab370f..e972242e 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/WholePhaseLockPolicyTest.java
-@@ -14,18 +14,19 @@
- 
+@@ -15,18 +15,19 @@
  package com.starrocks.sql;
  
+ import com.starrocks.authorization.NativeAccessController;
 +import com.starrocks.authorization.SecurityPolicyRewriteRule;
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.OlapTable;
@@ -1066,7 +975,7 @@ index 98f8b3e3a5..71439d0176 100644
  import com.starrocks.sql.ast.StatementBase;
  import com.starrocks.sql.ast.expression.Expr;
  import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
-@@ -61,6 +62,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+@@ -62,6 +63,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
      private static final String MAP_DB = "test_policy_lock_map";
      private static final String GUARDED = "test.t_policy_lock";
      private static final String VIEW = "test.v_policy_lock";
@@ -1074,7 +983,7 @@ index 98f8b3e3a5..71439d0176 100644
  
      private final Set<String> pruned = new CopyOnWriteArraySet<>();
      private final List<String> prunedWithoutLock = new CopyOnWriteArrayList<>();
-@@ -73,6 +75,8 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+@@ -74,6 +76,8 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
          starRocksAssert.useDatabase("test").withTable("CREATE TABLE " + GUARDED + " (k1 BIGINT, v1 BIGINT) "
                  + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
          starRocksAssert.withView("CREATE VIEW " + VIEW + " AS SELECT k1, v1 FROM " + GUARDED);
@@ -1083,16 +992,16 @@ index 98f8b3e3a5..71439d0176 100644
      }
  
      @BeforeEach
-@@ -81,7 +85,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
-         new MockUp<Authorizer>() {
+@@ -85,7 +89,7 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+         new MockUp<NativeAccessController>() {
              @Mock
-             public Expr getRowAccessPolicy(ConnectContext context, TableName tableName) {
+             public Expr getRowAccessPolicy(Invocation invocation, ConnectContext context, TableName tableName) {
 -                if (!"t_policy_lock".equalsIgnoreCase(tableName.getTbl())) {
 +                if (!tableName.getTbl().toLowerCase().startsWith("t_policy_lock")) {
-                     return null;
+                     return invocation.proceed(context, tableName);
                  }
                  return SqlParser.parseSqlToExpr("EXISTS (SELECT 1 FROM " + MAP_DB + ".t_map m WHERE m.k = k1)",
-@@ -123,19 +127,16 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+@@ -121,19 +125,16 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
          connectContext.getSessionVariable().setCboUseDBLock(cboUseDBLock);
      }
  
@@ -1117,7 +1026,7 @@ index 98f8b3e3a5..71439d0176 100644
          ExecPlan execPlan = StatementPlanner.plan(stmt, connectContext);
          return execPlan.getExplainString(TExplainLevel.NORMAL);
      }
-@@ -171,6 +172,26 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
+@@ -169,6 +170,26 @@ public class WholePhaseLockPolicyTest extends PlanTestBase {
          assertPolicyTablePlannedUnderTheLock("INSERT INTO test.t0 SELECT k1, v1, v1 FROM " + GUARDED);
      }
  
@@ -1146,7 +1055,7 @@ index 98f8b3e3a5..71439d0176 100644
       * policies it applied are in it by then, so the walk reaches the mapping table without asking the access
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
 new file mode 100644
-index 0000000000..5e32f2d56e
+index 00000000..5e32f2d5
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/IcebergDeleteUnderRowFilterPlanTest.java
 @@ -0,0 +1,91 @@
@@ -1243,7 +1152,7 @@ index 0000000000..5e32f2d56e
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java
 new file mode 100644
-index 0000000000..7b777592a1
+index 00000000..7b777592
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/InsertUnderRowFilterPlanTest.java
 @@ -0,0 +1,115 @@
@@ -1363,7 +1272,7 @@ index 0000000000..7b777592a1
 +    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 5ff74c88eb..178a272cf6 100644
+index fa0c3b87..03b0902d 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -288,6 +288,11 @@ public enum ErrorCode {
@@ -1379,5 +1288,5 @@ index 5ff74c88eb..178a272cf6 100644
      /**
       * 5300 - 5399: Lock and Transaction
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

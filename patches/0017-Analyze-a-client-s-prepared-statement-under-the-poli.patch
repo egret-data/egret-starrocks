@@ -1,8 +1,8 @@
-From 575173e3ee1b7293245fac9f2fdc722cfc1181fa Mon Sep 17 00:00:00 2001
+From 9de09187ae658958c55c24774f789d7c362cb419 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 14 Dec 2026 19:35:01 +0700
-Subject: [PATCH 17/17] Analyze a client's prepared statement under the
- policies in force at each EXECUTE
+Subject: [PATCH] Analyze a client's prepared statement under the policies in
+ force at each EXECUTE
 
 A prepared statement is analyzed again on every EXECUTE, but the analyzer
 replaces a relation under a row access or column masking policy with the
@@ -29,7 +29,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 9ec296de26..0c38bd4780 100644
+index 9ec296de..0c38bd47 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 @@ -14,10 +14,12 @@
@@ -114,10 +114,10 @@ index 9ec296de26..0c38bd4780 100644
       * Whether markRelationsForRewrite marked this INSERT, UPDATE, DELETE or MERGE INTO, i.e. it comes from a client
       * and its target is subject to its user's security policies. Statements the FE runs on its own are not marked.
 diff --git a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
-index 6b99622793..3215c89bdd 100644
+index 1cbdcd4e..c82ef1a3 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/qe/StmtExecutor.java
-@@ -51,6 +51,7 @@ import com.starrocks.authorization.ExplainCostsPolicyCheck;
+@@ -52,6 +52,7 @@ import com.starrocks.authorization.ExplainCostsPolicyCheck;
  import com.starrocks.authorization.ObjectType;
  import com.starrocks.authorization.PrivilegeException;
  import com.starrocks.authorization.PrivilegeType;
@@ -125,7 +125,7 @@ index 6b99622793..3215c89bdd 100644
  import com.starrocks.catalog.Catalog;
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.Database;
-@@ -875,7 +876,11 @@ public class StmtExecutor {
+@@ -889,7 +890,11 @@ public class StmtExecutor {
                                  "prepare statement can't be found @ %s, maybe has expired",
                                  executeStmt.getStmtName());
                      }
@@ -138,7 +138,7 @@ index 6b99622793..3215c89bdd 100644
                      parsedStmt = prepareStmt.assignValues(executeStmt.getParamsExpr());
                      parsedStmt.setOrigStmt(originStmt);
  
-@@ -884,7 +889,9 @@ public class StmtExecutor {
+@@ -898,7 +903,9 @@ public class StmtExecutor {
                      }
  
                      try {
@@ -151,7 +151,7 @@ index 6b99622793..3215c89bdd 100644
                              throw new SemanticException(e.getMessage() +
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
 new file mode 100644
-index 0000000000..f5b2b9e1d4
+index 00000000..f5b2b9e1
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/PreparedStatementPolicyTest.java
 @@ -0,0 +1,137 @@
@@ -293,5 +293,5 @@ index 0000000000..f5b2b9e1d4
 +    }
 +}
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 
