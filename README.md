@@ -31,6 +31,7 @@ until a StarRocks release contains it, any StarRocks with Iceberg catalogs is ex
 | `0015` | `SET @v = (SELECT phone FROM customers)` read the table without the user's masks and row filters, and `SELECT @v` then returned the value in the clear; the same with a `SET_USER_VARIABLE` hint, whose queries run before the statement. The relations a user variable's query reads are now marked for the policy rewrite as a query's are. | No upstream issue or fix yet; `main` has the same code. |
 | `0016` | Two reads of a table's rows that no policy rewrite reaches: an `EXPORT` job copies the table's tablets as stored, so a user under a row filter who holds `EXPORT` exported every row in the clear; a `[_SYNC_MV_]` read scans a synchronous materialized view's index, which holds the base table's rows and which the policy rewrite skips. Both are now refused (error 5217) when a row access or column masking policy on the table applies to the user. | No upstream issue or fix yet; `main` has the same code. |
 | `0017` | Since `0002`, a statement prepared with `PREPARE` or `COM_STMT_PREPARE` was analyzed under its user's masks and row filters, but only once: the analyzer replaces a table under a policy with the policy's subquery in the prepared statement itself, and every later `EXECUTE` analyzed that statement again, so it kept the policies of the first analysis. A policy added, tightened or removed after the `PREPARE` never reached a statement prepared before it, for as long as the connection lived (a connection pool or a driver that prepares once). An `EXECUTE` of a client's prepared statement now runs the statement parsed again from the `PREPARE`'s text, under the policies in force at that `EXECUTE`; its plan is not cached, which costs the point-query plan cache for client statements. | No upstream issue or fix yet; `main` has the same code. |
+| `0018` | Not a policy fix, but any user who may `MERGE` into an Iceberg table could crash the BE. The BE sink of 4.2.0 and 4.2.1 reads the `op_code` column by position. Two columns set to the same expression (`SET region = t.email`, `SET a = 'x', b = 'x'`) shared one column in the plan, and the BE read past the end of the chunk (SIGSEGV; the client gets `Backend node not found`). A source column with a low-cardinality dictionary put a decoded column behind `op_code`, and the `MERGE` failed with `Unknown op_code` or, as reported upstream, wrote nothing or the wrong operation. Every output column of a `MERGE` now has its own column, `op_code` last, and a `MERGE` is planned without the low-cardinality rewrite. | Issues [#89024](https://github.com/StarRocks/starrocks/issues/89024), [#86814](https://github.com/StarRocks/starrocks/issues/86814). Fixed in the BE by [#86845](https://github.com/StarRocks/starrocks/pull/86845) ([#87179](https://github.com/StarRocks/starrocks/pull/87179) on `branch-4.2`), in no 4.2 release as of 2026-12-30; drop the patch on a release that has it. |
 
 Drop a patch when the upstream release in `UPSTREAM` contains it; the numbers of the others do not change. Checked
 against 4.2.1 on 2026-12-30:
@@ -89,12 +90,17 @@ Run it against the official image too: the checks tagged with a patch number mus
 shows that each check detects what its patch fixes. Checks tagged `-` (controls) and `guard` (a
 behaviour a patch must not break) pass on both.
 
+Result on 2026-12-30 with `0018` added (to be `4.2.1-egret.2`): 69/69 checks, 60/60 `MERGE INTO`/`UPDATE`/`DELETE`/
+`INSERT` checks and 10/10 audit checks passed. Against the official `starrocks/allin1-ubuntu:4.2.1`: 36/69 and 14/60;
+both `0018` checks fail there with the BE crash.
+
 Result on 2026-12-30 against `4.2.1-egret.1`: 69/69 checks, 58/58 `MERGE INTO`/`UPDATE`/`DELETE`/`INSERT` checks and
 10/10 audit checks passed. Against the official `starrocks/allin1-ubuntu:4.2.1`: 36/69 and 14/58, the controls and
 guards; every check tagged with a patch number fails there, and no control or guard does. The four `0002` checks read
 clear values through `PREPARE` and the binary protocol there, so 4.2.1 does not fix prepared statements. The HTTP SQL,
 Arrow Flight SQL and `PIVOT` checks pass on it and are controls now. One `0013` check (`UPDATE SET region = t.email`)
-fails there with a BE error rather than with a masked value copied, so it does not show the leak by itself.
+fails there with a BE error rather than with a masked value copied, so it does not show the leak by itself
+(the BE crash `0018` works around).
 
 Result on 2026-12-14 against `4.2.0-egret.2` (patches `0001` to `0017`): 69/69 checks, 58/58 `MERGE INTO`/`UPDATE`/
 `DELETE`/`INSERT` checks and 10/10 audit checks passed. Against the official `starrocks/allin1-ubuntu:4.2.0`: 32/69
@@ -197,6 +203,10 @@ and are not published here until those follow-ups land.
   used by whoever may use it; that is the administrator's choice and `0009` does not touch it.
 - Arrow Flight SQL fails on the official images unless the FE JVM gets
   `--add-opens=java.base/java.nio=ALL-UNNAMED`; the e2e adds it to test Flight SQL.
+- The 4.2 images up to `4.2.1-egret.1` have the two `MERGE INTO` bugs `0018` works around: a BE crash, and
+  `Unknown op_code`. On those, make the expressions of two columns differ (`concat(t.email, '')`), and run a `MERGE`
+  from a native table as `MERGE /*+ SET_VAR(cbo_enable_low_cardinality_optimize=false) */ INTO ...`. The bugs are in the
+  official BE, so `0018` protects only statements this FE plans.
 
 ## Moving to a new upstream release
 

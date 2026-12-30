@@ -1,0 +1,242 @@
+From 8cef12262dff0de4511dfbb858143a05dfda8760 Mon Sep 17 00:00:00 2001
+From: Hoang Quoc Viet <hoangquocvietbk2.13@gmail.com>
+Date: Wed, 30 Dec 2026 20:20:19 +0700
+Subject: [PATCH] Keep op_code the last column of the chunk a MERGE INTO writes
+
+The BE row-delta sink of 4.2.0 and 4.2.1 reads op_code by position, as the
+last of the sink's output columns, without a bounds check. Two plans break
+that. Columns set to the same expression (SET a = t.b, or SET a = 'x', b =
+'x') shared one column ref, so the chunk had a column fewer than the sink
+expected and the BE read past its end and crashed: any user who may MERGE
+into an Iceberg table could stop it. And the low-cardinality rewrite put
+decoded string columns behind op_code, so the MERGE failed with "Unknown
+op_code" or wrote nothing.
+
+Every output column of a MERGE now has a column ref of its own, op_code's
+the highest, and a MERGE is planned without the low-cardinality rewrite.
+Upstream reads op_code by slot id in the BE since #86845, which no 4.2
+release contains yet; drop this patch on a release that does.
+
+Upstream issues: #89024, #86814.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/starrocks/sql/MergeIntoPlanner.java   | 46 +++++++++++-
+ .../starrocks/sql/plan/MergeIntoPlanTest.java | 73 +++++++++++++++++++
+ 2 files changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/MergeIntoPlanner.java b/fe/fe-core/src/main/java/com/starrocks/sql/MergeIntoPlanner.java
+index 7a53cdb5..486dd872 100644
+--- a/fe/fe-core/src/main/java/com/starrocks/sql/MergeIntoPlanner.java
++++ b/fe/fe-core/src/main/java/com/starrocks/sql/MergeIntoPlanner.java
+@@ -50,8 +50,11 @@ import com.starrocks.sql.optimizer.OptimizerFactory;
+ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+ import com.starrocks.sql.optimizer.base.ColumnRefSet;
+ import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
++import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
++import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+ import com.starrocks.sql.optimizer.transformer.LogicalPlan;
++import com.starrocks.sql.optimizer.transformer.OptExprBuilder;
+ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
+ import com.starrocks.sql.plan.ExecPlan;
+ import com.starrocks.sql.plan.PlanFragmentBuilder;
+@@ -62,8 +65,12 @@ import org.apache.iceberg.expressions.Expression;
+ import java.util.ArrayDeque;
+ import java.util.Arrays;
+ import java.util.Collections;
++import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.List;
++import java.util.Map;
+ import java.util.Queue;
++import java.util.Set;
+ 
+ public class MergeIntoPlanner {
+ 
+@@ -94,6 +101,34 @@ public class MergeIntoPlanner {
+         selectRelation.setOutputExpr(extendedOutput);
+     }
+ 
++    /**
++     * Give every output column a column ref of its own, with op_code's the highest, when two of them share one:
++     * the transformer maps equal expressions (SET a = 'x', b = 'x', or SET a = t.b) to one column ref. The BE
++     * row-delta sink of 4.2.0 and 4.2.1 reads op_code by position, as the last of outputColumns.size() columns, so
++     * with a column fewer in the chunk it reads past its end and crashes the BE (upstream issue #89024). A
++     * projection emits its columns in slot id order, hence a new ref for op_code too. Upstream reads op_code by
++     * slot id since #86845.
++     *
++     * @param outputColumns the plan's output columns, op_code last; the shared ones are replaced in place
++     */
++    private static OptExprBuilder projectSharedOutputColumns(OptExprBuilder root, List<ColumnRefOperator> outputColumns,
++                                                             ColumnRefFactory columnRefFactory) {
++        if (new HashSet<>(outputColumns).size() == outputColumns.size()) {
++            return root;
++        }
++        Map<ColumnRefOperator, ScalarOperator> projection = new HashMap<>();
++        Set<ColumnRefOperator> seen = new HashSet<>();
++        int opCodeIndex = outputColumns.size() - 1;
++        for (int i = 0; i < outputColumns.size(); i++) {
++            ColumnRefOperator column = outputColumns.get(i);
++            if (!seen.add(column) || i == opCodeIndex) {
++                outputColumns.set(i, columnRefFactory.create(column.getName(), column.getType(), column.isNullable()));
++            }
++            projection.put(outputColumns.get(i), column);
++        }
++        return root.withNewRoot(new LogicalProjectOperator(projection));
++    }
++
+     public ExecPlan plan(MergeIntoStmt mergeIntoStmt, ConnectContext session) {
+         // The BE EnforceUniqueRowLocatorNode is pipeline-engine-only (its non-pipeline entry
+         // points return NotSupported), so fail fast with a clear message instead of
+@@ -114,7 +149,8 @@ public class MergeIntoPlanner {
+         ColumnRefFactory columnRefFactory = new ColumnRefFactory();
+         LogicalPlan logicalPlan = new RelationTransformer(columnRefFactory, session).transform(query);
+ 
+-        List<ColumnRefOperator> outputColumns = logicalPlan.getOutputColumn();
++        List<ColumnRefOperator> outputColumns = Lists.newArrayList(logicalPlan.getOutputColumn());
++        OptExprBuilder root = projectSharedOutputColumns(logicalPlan.getRootBuilder(), outputColumns, columnRefFactory);
+         Table targetTable = mergeIntoStmt.getTable();
+ 
+         if (!(targetTable instanceof IcebergTable)) {
+@@ -138,7 +174,7 @@ public class MergeIntoPlanner {
+         PhysicalPropertySet requiredProperty =
+                 IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns, colNames);
+ 
+-        return createMergePlan(mergeIntoStmt, session, logicalPlan.getRootBuilder().getRoot(),
++        return createMergePlan(mergeIntoStmt, session, root.getRoot(),
+                 columnRefFactory, outputColumns, colNames, icebergTable, requiredProperty);
+     }
+ 
+@@ -149,10 +185,15 @@ public class MergeIntoPlanner {
+         // Before planning, so the optimizer and the fragments see spill on.
+         IcebergPlannerUtils.enableConnectorSinkSpill(session);
+         boolean prevIsEnableLocalShuffleAgg = session.getSessionVariable().isEnableLocalShuffleAgg();
++        boolean prevLowCardinalityOptimize = session.getSessionVariable().isEnableLowCardinalityOptimize();
+         boolean prevSkewJoinOptimizeV1 = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV1();
+         boolean prevSkewJoinOptimizeV2 = session.getSessionVariable().isEnableOptimizerSkewJoinOptimizeV2();
+         try {
+             session.getSessionVariable().setEnableLocalShuffleAgg(false);
++            // A Decode node appends the decoded string columns to the chunk, behind op_code, which the BE sink of
++            // 4.2.0 and 4.2.1 reads as the last column: the MERGE then fails with "Unknown op_code" or takes another
++            // column's values for operations (upstream issue #86814).
++            session.getSessionVariable().setEnableLowCardinalityOptimize(false);
+             // Disable BOTH skew-join rewrites for the MERGE plan. The broadcast rewrite (V2) replicates
+             // the target side, and the query-rewrite rewrite (V1) salts skewed keys with a random value;
+             // either one scatters the source rows matching one target row across drivers and breaks the
+@@ -178,6 +219,7 @@ public class MergeIntoPlanner {
+             return execPlan;
+         } finally {
+             session.getSessionVariable().setEnableLocalShuffleAgg(prevIsEnableLocalShuffleAgg);
++            session.getSessionVariable().setEnableLowCardinalityOptimize(prevLowCardinalityOptimize);
+             // Restore the previous skew mode; the single-flag setters flip the other off, so picking
+             // by the previous mode is enough to recover the normal states (V2 default / V1 / both off).
+             if (prevSkewJoinOptimizeV2) {
+diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/plan/MergeIntoPlanTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/plan/MergeIntoPlanTest.java
+index cfea03f1..96fc7c1e 100644
+--- a/fe/fe-core/src/test/java/com/starrocks/sql/plan/MergeIntoPlanTest.java
++++ b/fe/fe-core/src/test/java/com/starrocks/sql/plan/MergeIntoPlanTest.java
+@@ -16,6 +16,7 @@ package com.starrocks.sql.plan;
+ 
+ import com.starrocks.catalog.Column;
+ import com.starrocks.catalog.IcebergTable;
++import com.starrocks.common.FeConstants;
+ import com.starrocks.common.util.UUIDUtil;
+ import com.starrocks.connector.iceberg.IcebergMetadata;
+ import com.starrocks.connector.iceberg.MockIcebergMetadata;
+@@ -32,6 +33,7 @@ import com.starrocks.planner.PlanFragment;
+ import com.starrocks.planner.PlanFragmentId;
+ import com.starrocks.planner.PlanNode;
+ import com.starrocks.planner.PlanNodeId;
++import com.starrocks.planner.ProjectNode;
+ import com.starrocks.planner.SlotDescriptor;
+ import com.starrocks.planner.SlotId;
+ import com.starrocks.planner.TupleDescriptor;
+@@ -57,8 +59,10 @@ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.HashSet;
+ import java.util.List;
+ import java.util.Queue;
++import java.util.Set;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
+@@ -720,4 +724,73 @@ public class MergeIntoPlanTest extends PlanTestBase {
+             connectContext.getSessionVariable().setEnablePipelineEngine(prev);
+         }
+     }
++
++    /**
++     * The BE row-delta sink of 4.2.0 and 4.2.1 reads op_code by position: the last column of the chunk. A
++     * projection emits its columns in slot id order, so every output column needs a slot of its own and op_code
++     * the highest one.
++     */
++    private static void assertOpCodeIsLastColumn(String sql) throws Exception {
++        ExecPlan execPlan = getMergeExecPlan(sql);
++        Set<Integer> outputSlots = new HashSet<>();
++        int maxSlot = -1;
++        int lastSlot = -1;
++        for (Object outputExpr : execPlan.getOutputExprs()) {
++            assertTrue(outputExpr instanceof SlotRef, sql + ": output is not a slot: " + outputExpr);
++            lastSlot = ((SlotRef) outputExpr).getSlotId().asInt();
++            maxSlot = Math.max(maxSlot, lastSlot);
++            assertTrue(outputSlots.add(lastSlot), sql + ": two output columns share slot " + lastSlot);
++        }
++        assertEquals(maxSlot, lastSlot, sql + ": op_code is not the last column");
++
++        ProjectNode projectNode = findNode(execPlan, ProjectNode.class);
++        assertNotNull(projectNode, sql);
++        Set<Integer> projectedSlots = new HashSet<>();
++        projectNode.getSlotMap().keySet().forEach(slotId -> projectedSlots.add(slotId.asInt()));
++        assertEquals(outputSlots, projectedSlots, sql + ": the sink's input has other columns than its output");
++    }
++
++    @Test
++    public void testMergeColumnsWithTheSameExpressionKeepTheirOwnSlots() throws Exception {
++        String unpartitioned = "MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
++                "USING (SELECT 1 AS id, 'new' AS data) AS s ON t.id = s.id ";
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED THEN UPDATE SET data = s.data");
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED THEN UPDATE SET data = t.date");
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED THEN UPDATE SET data = 'x', date = 'x'");
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED THEN UPDATE SET data = s.data, date = s.data");
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED THEN UPDATE SET data = s.data, date = s.data " +
++                "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.data)");
++        assertOpCodeIsLastColumn(unpartitioned + "WHEN MATCHED AND t.data = 'a' THEN DELETE " +
++                "WHEN MATCHED THEN UPDATE SET data = t.date");
++        // date is the partition column: its value feeds the shuffle below the sink.
++        assertOpCodeIsLastColumn("MERGE INTO iceberg0.partitioned_db.t1_v2 AS t " +
++                "USING (SELECT id, data, date FROM iceberg0.partitioned_db.t1_v2) AS s ON t.id = s.id " +
++                "WHEN MATCHED THEN UPDATE SET data = t.date");
++    }
++
++    @Test
++    public void testMergeDoesNotDecodeDictionaryColumns() throws Exception {
++        // A Decode node puts the decoded string columns behind op_code in the chunk.
++        starRocksAssert.withTable("CREATE TABLE merge_dict_src (id INT NOT NULL, data VARCHAR(64), date VARCHAR(64)) " +
++                "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
++        boolean prevMockDict = FeConstants.USE_MOCK_DICT_MANAGER;
++        boolean prevLowCardinality = connectContext.getSessionVariable().isEnableLowCardinalityOptimize();
++        FeConstants.USE_MOCK_DICT_MANAGER = true;
++        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
++        try {
++            // The query uses the dictionary, so the MERGE over the same source could too.
++            assertTrue(getFragmentPlan("SELECT data, count(*) FROM merge_dict_src GROUP BY data").contains("Decode"));
++            String plan = getMergeExecPlanString("MERGE INTO iceberg0.unpartitioned_db.t0_v2 AS t " +
++                    "USING merge_dict_src AS s ON t.id = s.id " +
++                    "WHEN MATCHED THEN UPDATE SET data = s.data, date = s.date " +
++                    "WHEN NOT MATCHED THEN INSERT (id, data, date) VALUES (s.id, s.data, s.date)");
++            assertFalse(plan.contains("Decode"), plan);
++            assertTrue(connectContext.getSessionVariable().isEnableLowCardinalityOptimize(),
++                    "planning a MERGE must leave the session's setting as it was");
++        } finally {
++            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(prevLowCardinality);
++            FeConstants.USE_MOCK_DICT_MANAGER = prevMockDict;
++            starRocksAssert.dropTable("merge_dict_src");
++        }
++    }
+ }
+-- 
+2.53.0
+

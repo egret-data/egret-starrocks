@@ -356,6 +356,16 @@ CHECKS = [
     ("alice DELETE FROM m_rf WHERE id = 2", "guard",
      lambda: write("alice", "DELETE FROM ice.sales.m_rf WHERE id = 2", rf=ORDERS_ROWS, read="m_rf"),
      [r for r in TGT_ALL if r[0] != 2]),
+
+    # --- two columns set to one expression crash the official BE of 4.2.0 and 4.2.1 (last: the BE restarts)
+    ("alice MERGE m_tgt SET region = t.email", "0018",
+     lambda: write("alice", "MERGE INTO ice.sales.m_tgt t USING (SELECT 1 AS id) s ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET region = t.email"),
+     [(1, "a@x.io", "a@x.io")] + TGT_ALL[1:]),
+    ("alice MERGE m_tgt SET region = 'x', email = 'x'", "0018",
+     lambda: write("alice", "MERGE INTO ice.sales.m_tgt t USING (SELECT 1 AS id) s ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET region = 'x', email = 'x'"),
+     [(1, "x", "x")] + TGT_ALL[1:]),
 ]
 
 
