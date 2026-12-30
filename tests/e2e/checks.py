@@ -112,17 +112,17 @@ CHECKS = [
      lambda r: isinstance(r, list) and [row[0] for row in r] == [1, 3]),
     ("bob WITH x AS (SELECT * orders)", "0003",
      lambda: text("bob", "WITH x AS (SELECT * FROM ice.sales.orders) SELECT * FROM x ORDER BY id"), ORDERS_BOB),
-    # PIVOT: the rewrite must reach the relation under a pivot.
+    # PIVOT: the rewrite must reach the relation under a pivot (patch 0002 until 4.2.1).
     ("alice PIVOT orders by region", "-", lambda: text("alice", PIVOT_REGION), [(2, 2)]),
-    ("bob PIVOT orders by region (filter)", "0002", lambda: text("bob", PIVOT_REGION), [(2, 0)]),
-    ("bob PIVOT orders email (mask+filter)", "0002", lambda: text("bob", PIVOT_EMAIL), [(None, None)]),
-    # The FE's HTTP SQL API and Arrow Flight SQL run user SQL outside the MySQL protocol.
+    ("bob PIVOT orders by region (filter)", "-", lambda: text("bob", PIVOT_REGION), [(2, 0)]),
+    ("bob PIVOT orders email (mask+filter)", "-", lambda: text("bob", PIVOT_EMAIL), [(None, None)]),
+    # The FE's HTTP SQL API and Arrow Flight SQL run user SQL outside the MySQL protocol (patch 0004 until 4.2.1).
     ("alice HTTP SQL orders", "-",
      lambda: http("alice", "ice", "sales", "SELECT id, region, email FROM orders ORDER BY id"), ORDERS_ALL),
-    ("bob HTTP SQL orders (mask+filter)", "0004",
+    ("bob HTTP SQL orders (mask+filter)", "-",
      lambda: http("bob", "ice", "sales", "SELECT id, region, email FROM orders ORDER BY id"), ORDERS_BOB),
     ("alice Flight SQL orders", "-", lambda: flight("alice", ORDERS_SQL.format(p=0)), ORDERS_ALL),
-    ("bob Flight SQL orders (mask+filter)", "0004", lambda: flight("bob", ORDERS_SQL.format(p=0)), ORDERS_BOB),
+    ("bob Flight SQL orders (mask+filter)", "-", lambda: flight("bob", ORDERS_SQL.format(p=0)), ORDERS_BOB),
     # SHOW CREATE CATALOG prints a catalog's endpoints and the ends of its keys.
     ("eve SHOW CREATE CATALOG ice", "0005", lambda: text("eve", "SHOW CREATE CATALOG ice"), DENIED),
     ("bob SHOW CREATE CATALOG ice (has grants in it)", "guard",

@@ -1,7 +1,7 @@
-From bff62892c93d3ead7c3dbdf6b667fc5b5a380048 Mon Sep 17 00:00:00 2001
+From d6d09ed1d3b1fd69c5aec6d56dd7753055d1400a Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:54:10 +0700
-Subject: [PATCH 06/17] Require OPERATE on SYSTEM for FILES()
+Subject: [PATCH] Require OPERATE on SYSTEM for FILES()
 
 FILES() had no privilege of its own (upstream #79980, #80233): any user who
 could log in read and wrote object storage through it, with no table
@@ -19,15 +19,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../starrocks/sql/analyzer/QueryAnalyzer.java |  2 +
  .../sql/analyzer/ShowStmtAnalyzer.java        |  2 +
  .../FilesFunctionPrivilegeTest.java           | 97 +++++++++++++++++++
- .../sql/analyzer/PrivilegeCheckerTest.java    |  7 ++
+ .../sql/analyzer/PrivilegeCheckerTest.java    | 13 +++
  .../java/com/starrocks/common/ErrorCode.java  |  3 +
- 7 files changed, 156 insertions(+)
+ 7 files changed, 162 insertions(+)
  create mode 100644 fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 new file mode 100644
-index 0000000000..39c0337c4a
+index 00000000..39c0337c
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 @@ -0,0 +1,43 @@
@@ -75,7 +75,7 @@ index 0000000000..39c0337c4a
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
-index 4e3277829e..1bb39371b1 100644
+index e976405f..f87122c9 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
 @@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
@@ -86,7 +86,7 @@ index 4e3277829e..1bb39371b1 100644
  import com.starrocks.catalog.Column;
  import com.starrocks.catalog.Database;
  import com.starrocks.catalog.ExternalOlapTable;
-@@ -851,6 +852,7 @@ public class InsertAnalyzer {
+@@ -930,6 +931,7 @@ public class InsertAnalyzer {
  
      private static Table getTargetTable(InsertStmt insertStmt, ConnectContext session) {
          if (insertStmt.useTableFunctionAsTargetTable()) {
@@ -95,7 +95,7 @@ index 4e3277829e..1bb39371b1 100644
          } else if (insertStmt.useBlackHoleTableAsTargetTable()) {
              return insertStmt.makeBlackHoleTable();
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index cd6b5ef880..64c2046702 100644
+index 2563f760..ff16ab95 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 @@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
@@ -104,9 +104,9 @@ index cd6b5ef880..64c2046702 100644
  import com.google.common.collect.Sets;
 +import com.starrocks.authorization.FilesFunctionPrivilege;
  import com.starrocks.authorization.SecurityPolicyRewriteRule;
+ import com.starrocks.catalog.Catalog;
  import com.starrocks.catalog.Column;
- import com.starrocks.catalog.ConnectorView;
-@@ -2905,6 +2906,7 @@ public class QueryAnalyzer {
+@@ -2981,6 +2982,7 @@ public class QueryAnalyzer {
      }
  
      private Table resolveTableFunctionTable(Map<String, String> properties, Consumer<TableFunctionTable> pushDownSchemaFunc) {
@@ -115,7 +115,7 @@ index cd6b5ef880..64c2046702 100644
              return new TableFunctionTable(properties, pushDownSchemaFunc);
          } catch (DdlException e) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
-index 83d1dbb546..e2b4070649 100644
+index 83d1dbb5..e2b40706 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 @@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
@@ -136,7 +136,7 @@ index 83d1dbb546..e2b4070649 100644
                  throw new SemanticException(
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 new file mode 100644
-index 0000000000..b21cf65642
+index 00000000..b21cf656
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 @@ -0,0 +1,97 @@
@@ -238,10 +238,10 @@ index 0000000000..b21cf65642
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-index 9b703ef78a..fa5c18a939 100644
+index 46a457d7..4f985ea1 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-@@ -3607,6 +3607,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -3630,6 +3630,12 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
              ShowResultSet res =
                      ShowExecutor.execute((ShowStmt) UtFrameUtils.parseStmtWithNewParser("show pipes", ctx), ctx);
              Assertions.assertEquals(0, res.getResultRows().size());
@@ -254,7 +254,7 @@ index 9b703ef78a..fa5c18a939 100644
              // create
              DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser(createSql, ctx), ctx);
              // show
-@@ -3656,6 +3662,7 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -3679,6 +3685,7 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
          //        ctxToRoot();
          DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser(createSql, ctx), ctx);
          DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser(createSql2, ctx), ctx);
@@ -262,8 +262,42 @@ index 9b703ef78a..fa5c18a939 100644
  
          // test show pipes
          ShowResultSet res =
+@@ -3801,6 +3808,8 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+             String replaceNewSql = "create or replace pipe p_not_exist " +
+                     "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', " +
+                     "'auto_ingest'='false') ";
++            // The pipes load through FILES(), which needs OPERATE on SYSTEM (FilesFunctionPrivilege).
++            grantRevokeSqlAsRoot("grant operate on system to test");
+             grantRevokeSqlAsRoot(String.format("grant CREATE PIPE on DATABASE %s to test", dbName));
+             verifyGrantRevoke(
+                     replaceSql,
+@@ -3820,6 +3829,7 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+             // no existing pipe to replace, so CREATE PIPE alone is enough
+             ctxToTestUser();
+             Authorizer.check(UtFrameUtils.parseStmtWithNewParser(replaceNewSql, ctx), ctx);
++            grantRevokeSqlAsRoot("revoke operate on system from test");
+             grantRevokeSqlAsRoot(String.format("revoke CREATE PIPE on DATABASE %s from test", dbName));
+         }
+ 
+@@ -3886,6 +3896,8 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+         starRocksAssert.withTable("create table db1.tbl_pipe_wh (id int, str string) properties('replication_num'='1')");
+         ctx.setDatabase("db1");
+         grantRevokeSqlAsRoot("grant INSERT on db1.tbl_pipe_wh to test");
++        // The pipes load through FILES(), which needs OPERATE on SYSTEM (FilesFunctionPrivilege).
++        grantRevokeSqlAsRoot("grant operate on system to test");
+         grantRevokeSqlAsRoot("grant CREATE PIPE on DATABASE db1 to test");
+         String asInsert = " as insert into tbl_pipe_wh select * from " +
+                 "files('path'='fake://dir/', 'format'='parquet', 'auto_ingest'='false')";
+@@ -3931,6 +3943,7 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+         ctxToRoot();
+         DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser("drop pipe p_wh", ctx), ctx);
+         grantRevokeSqlAsRoot("revoke CREATE PIPE on DATABASE db1 from test");
++        grantRevokeSqlAsRoot("revoke operate on system from test");
+         grantRevokeSqlAsRoot("revoke INSERT on db1.tbl_pipe_wh from test");
+         starRocksAssert.dropTable("tbl_pipe_wh");
+         ctx.setDatabase(null);
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 77e8525e14..339c1523b0 100644
+index 3a83bcf6..bd7a5619 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -275,6 +275,9 @@ public enum ErrorCode {
@@ -277,5 +311,5 @@ index 77e8525e14..339c1523b0 100644
      /**
       * 5300 - 5399: Lock and Transaction
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

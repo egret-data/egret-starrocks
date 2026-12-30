@@ -1,8 +1,8 @@
-From f60fdcb9c183ce188513de07a4d7e3c1c12250dd Mon Sep 17 00:00:00 2001
+From 316f92206aec46483b7bfe4c712cf8cb5005825b Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 2 Nov 2026 19:14:11 +0700
-Subject: [PATCH 03/17] Keep hidden columns hidden from * when a security
- policy rewrites a table
+Subject: [PATCH] Keep hidden columns hidden from * when a security policy
+ rewrites a table
 
 A row access or column masking policy rewrites the table into a subquery
 that selects every column of the base schema by name, including hidden ones
@@ -27,10 +27,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-index 7f39aa4acc..909335f6ef 100644
+index 1c93eecf..b786815a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/SecurityPolicyRewriteRule.java
-@@ -34,6 +34,8 @@ import java.util.ArrayList;
+@@ -36,6 +36,8 @@ import java.util.ArrayList;
  import java.util.Collections;
  import java.util.List;
  import java.util.Map;
@@ -39,7 +39,7 @@ index 7f39aa4acc..909335f6ef 100644
  import java.util.stream.Collectors;
  
  public class SecurityPolicyRewriteRule {
-@@ -90,4 +92,22 @@ public class SecurityPolicyRewriteRule {
+@@ -102,4 +104,22 @@ public class SecurityPolicyRewriteRule {
          selectRelation.setOrderBy(Collections.emptyList());
          return new QueryStatement(selectRelation);
      }
@@ -63,10 +63,10 @@ index 7f39aa4acc..909335f6ef 100644
 +    }
  }
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index 020cbff5a1..cd6b5ef880 100644
+index 0fbe6473..2563f760 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-@@ -960,7 +960,8 @@ public class QueryAnalyzer {
+@@ -987,7 +987,8 @@ public class QueryAnalyzer {
                      return r;
                  } else {
                      r.setNeedRewrittenByPolicy(false);
@@ -76,19 +76,19 @@ index 020cbff5a1..cd6b5ef880 100644
  
                      // If an alias exists, rewrite the alias into subquery to ensure
                      // that the original expression can be resolved correctly.
-@@ -1637,8 +1638,9 @@ public class QueryAnalyzer {
+@@ -1668,8 +1669,9 @@ public class QueryAnalyzer {
                      fieldResolveName = field.getName();
                  }
  
 +                boolean visible = !subquery.getHiddenColumnNames().contains(field.getName());
                  outputFields.add(new Field(fieldResolveName, field.getType(), subquery.getResolveTableName(),
--                        field.getOriginExpression()));
-+                        field.getOriginExpression(), visible));
+-                        field.getOriginExpression(), true, field.isNullable()));
++                        field.getOriginExpression(), visible, field.isNullable()));
  
              }
              Scope scope = new Scope(RelationId.of(subquery), new RelationFields(outputFields.build()));
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
-index e9629fff7a..eaa68f98e4 100644
+index e9629fff..eaa68f98 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/SubqueryRelation.java
 @@ -18,22 +18,39 @@ import com.starrocks.sql.analyzer.FieldId;
@@ -144,7 +144,7 @@ index e9629fff7a..eaa68f98e4 100644
          return queryStatement.getQueryRelation().getColumnReferences();
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 new file mode 100644
-index 0000000000..8392301e55
+index 00000000..8392301e
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/SecurityPolicyHiddenColumnTest.java
 @@ -0,0 +1,147 @@
@@ -296,5 +296,5 @@ index 0000000000..8392301e55
 +    }
 +}
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

@@ -1,8 +1,8 @@
-From b7c6837fff451863a7d37e342b27393875fbbe26 Mon Sep 17 00:00:00 2001
+From d0ac1ba1633b34604bca2896e388cf2dff6ba341 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Mon, 14 Dec 2026 19:23:12 +0700
-Subject: [PATCH 16/17] Refuse EXPORT and [_SYNC_MV_] reads of a table under a
- row access or masking policy
+Subject: [PATCH] Refuse EXPORT and [_SYNC_MV_] reads of a table under a row
+ access or masking policy
 
 Two reads of a table's rows bypassed the user's row filters and masks.
 An EXPORT job copies the table's tablets as they are stored, with no
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index bf2eaf814b..9b25f25803 100644
+index db2d3f28..ecb67c7e 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -42,6 +42,7 @@ import com.starrocks.catalog.UserIdentity;
@@ -37,7 +37,7 @@ index bf2eaf814b..9b25f25803 100644
  import com.starrocks.common.MetaNotFoundException;
  import com.starrocks.common.util.ProfileManager;
  import com.starrocks.common.util.PropertyAnalyzer;
-@@ -2786,6 +2787,14 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2794,6 +2795,14 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
              TableName tableName = new TableName(tableRef.getCatalogName(), tableRef.getDbName(),
                      tableRef.getTableName(), tableRef.getPos());
              Authorizer.checkTableAction(context, tableName, PrivilegeType.EXPORT);
@@ -53,7 +53,7 @@ index bf2eaf814b..9b25f25803 100644
              AccessDeniedException.reportAccessDenied(
                      statement.getCatalogName(),
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index fc32711094..bc5c1478e1 100644
+index d275045b..a29dbec5 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 @@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
@@ -63,16 +63,16 @@ index fc32711094..bc5c1478e1 100644
 +import com.starrocks.authorization.ColumnPrivilege;
  import com.starrocks.authorization.FilesFunctionPrivilege;
  import com.starrocks.authorization.SecurityPolicyRewriteRule;
- import com.starrocks.catalog.Column;
-@@ -44,6 +45,7 @@ import com.starrocks.common.Config;
+ import com.starrocks.catalog.Catalog;
+@@ -46,6 +47,7 @@ import com.starrocks.common.Config;
  import com.starrocks.common.DdlException;
  import com.starrocks.common.ErrorCode;
  import com.starrocks.common.ErrorReport;
 +import com.starrocks.common.ErrorReportException;
+ import com.starrocks.common.FeConstants;
  import com.starrocks.common.Pair;
  import com.starrocks.common.profile.Timer;
- import com.starrocks.common.profile.Tracers;
-@@ -2830,6 +2832,14 @@ public class QueryAnalyzer {
+@@ -2897,6 +2899,14 @@ public class QueryAnalyzer {
                          Table mvTable = materializedIndex.first;
                          Preconditions.checkState(mvTable != null);
                          Preconditions.checkState(mvTable instanceof OlapTable);
@@ -84,12 +84,12 @@ index fc32711094..bc5c1478e1 100644
 +                            throw ErrorReportException.report(ErrorCode.ERR_ACCESS_DENIED_READ_WITHOUT_POLICY,
 +                                    "a [_SYNC_MV_] read of " + tbName, baseTableName.toString());
 +                        }
-                         // Add read lock to avoid concurrent problems.
                          OlapTable mvOlapTable = new OlapTable(mvTable.getType());
-                         // Known: PlannerMetaLocker does not collect a [_SYNC_MV_] relation, so this copies the
+                         // Known: when a statement is planned, PlannerMetaLocker collects the base table of a
+                         // [_SYNC_MV_] relation by its index name, so this copy is taken under its READ lock. But not
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
 new file mode 100644
-index 0000000000..772138df74
+index 00000000..772138df
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ReadWithoutPolicyTest.java
 @@ -0,0 +1,109 @@
@@ -203,7 +203,7 @@ index 0000000000..772138df74
 +    }
 +}
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index 178a272cf6..54eede09a9 100644
+index 03b0902d..3c678952 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -293,6 +293,9 @@ public enum ErrorCode {
@@ -217,5 +217,5 @@ index 178a272cf6..54eede09a9 100644
      /**
       * 5300 - 5399: Lock and Transaction
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

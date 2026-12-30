@@ -1,7 +1,7 @@
-From 450b3e04202056041f9860967dce58b3bc2f368c Mon Sep 17 00:00:00 2001
+From 1ccc298ae9d826d25dad3dd9c12436116347aaa6 Mon Sep 17 00:00:00 2001
 From: 1Pro-L4R8 <hoangquocvietbk2.13@gmail.com>
 Date: Tue, 3 Nov 2026 10:12:24 +0700
-Subject: [PATCH 09/17] Require OPERATE on SYSTEM for storage access with the
+Subject: [PATCH] Require OPERATE on SYSTEM for storage access with the
  cluster's identity
 
 BROKER LOAD, EXPORT, SELECT ... INTO OUTFILE and CREATE EXTERNAL TABLE ...
@@ -50,7 +50,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
-index 39c0337c4a..6d68be60d5 100644
+index 39c0337c..6d68be60 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/FilesFunctionPrivilege.java
 @@ -14,26 +14,39 @@
@@ -100,7 +100,7 @@ index 39c0337c4a..6d68be60d5 100644
          } catch (AccessDeniedException e) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
 new file mode 100644
-index 0000000000..eac81d2b98
+index 00000000..eac81d2b
 --- /dev/null
 +++ b/fe/fe-core/src/main/java/com/starrocks/authorization/ServerStorageIdentityCheck.java
 @@ -0,0 +1,176 @@
@@ -281,7 +281,7 @@ index 0000000000..eac81d2b98
 +    }
 +}
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
-index 86f8ee290c..197dce2e0e 100644
+index 09a6a4c2..5a7022a6 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/AuthorizerStmtVisitor.java
 @@ -24,10 +24,12 @@ import com.starrocks.authorization.ObjectType;
@@ -297,14 +297,15 @@ index 86f8ee290c..197dce2e0e 100644
  import com.starrocks.catalog.Function;
  import com.starrocks.catalog.FunctionName;
  import com.starrocks.catalog.FunctionSearchDesc;
-@@ -270,12 +272,14 @@ import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
+@@ -271,6 +273,7 @@ import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
  import com.starrocks.sql.ast.warehouse.cngroup.EnableDisableCnGroupStmt;
 +import com.starrocks.sql.common.EngineType;
  import com.starrocks.sql.common.MetaUtils;
  import com.starrocks.sql.parser.NodePosition;
- import org.apache.commons.collections4.CollectionUtils;
+ import com.starrocks.warehouse.Warehouse;
+@@ -279,6 +282,7 @@ import org.apache.commons.lang3.StringUtils;
  import org.apache.logging.log4j.LogManager;
  import org.apache.logging.log4j.Logger;
  
@@ -312,7 +313,7 @@ index 86f8ee290c..197dce2e0e 100644
  import java.util.HashSet;
  import java.util.List;
  import java.util.Map;
-@@ -305,6 +309,10 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -308,6 +312,10 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
      @Override
      public Void visitQueryStatement(QueryStatement statement, ConnectContext context) {
          checkSelectTableAction(context, statement, Lists.newArrayList());
@@ -323,7 +324,7 @@ index 86f8ee290c..197dce2e0e 100644
  
          List<HintNode> hintNodes = null;
          if (statement.getQueryRelation() instanceof SelectRelation) {
-@@ -670,6 +678,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -673,6 +681,11 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitLoadStatement(LoadStmt statement, ConnectContext context) {
@@ -335,7 +336,7 @@ index 86f8ee290c..197dce2e0e 100644
          // check resource privilege
          if (null != statement.getResourceDesc()) {
              String resourceName = statement.getResourceDesc().getName();
-@@ -2045,6 +2058,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2053,6 +2066,12 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
  
      @Override
      public Void visitCreateTableStatement(CreateTableStmt statement, ConnectContext context) {
@@ -348,7 +349,7 @@ index 86f8ee290c..197dce2e0e 100644
          String catalog = statement.getCatalogName();
          if (catalog == null) {
              catalog = context.getCurrentCatalog();
-@@ -2771,6 +2790,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
+@@ -2779,6 +2798,9 @@ public class AuthorizerStmtVisitor implements AstVisitorExtendInterface<Void, Co
                      context.getCurrentUserIdentity(), context.getCurrentRoleIds(),
                      PrivilegeType.EXPORT.name(), ObjectType.TABLE.name(), statement.getTableName());
          }
@@ -359,10 +360,10 @@ index 86f8ee290c..197dce2e0e 100644
      }
  
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
-index 1bb39371b1..5b5e32227e 100644
+index f87122c9..e1ad038f 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/InsertAnalyzer.java
-@@ -852,7 +852,7 @@ public class InsertAnalyzer {
+@@ -931,7 +931,7 @@ public class InsertAnalyzer {
  
      private static Table getTargetTable(InsertStmt insertStmt, ConnectContext session) {
          if (insertStmt.useTableFunctionAsTargetTable()) {
@@ -372,10 +373,10 @@ index 1bb39371b1..5b5e32227e 100644
          } else if (insertStmt.useBlackHoleTableAsTargetTable()) {
              return insertStmt.makeBlackHoleTable();
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-index 64c2046702..fc32711094 100644
+index ff16ab95..d275045b 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/QueryAnalyzer.java
-@@ -2906,7 +2906,7 @@ public class QueryAnalyzer {
+@@ -2982,7 +2982,7 @@ public class QueryAnalyzer {
      }
  
      private Table resolveTableFunctionTable(Map<String, String> properties, Consumer<TableFunctionTable> pushDownSchemaFunc) {
@@ -385,7 +386,7 @@ index 64c2046702..fc32711094 100644
              return new TableFunctionTable(properties, pushDownSchemaFunc);
          } catch (DdlException e) {
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
-index e2b4070649..45e33709dc 100644
+index e2b40706..45e33709 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/analyzer/ShowStmtAnalyzer.java
 @@ -374,8 +374,8 @@ public class ShowStmtAnalyzer {
@@ -399,7 +400,7 @@ index e2b4070649..45e33709dc 100644
                  throw new SemanticException(
                          "'schema' is not supported in DESC FILES; remove it and rely on schema inference");
 diff --git a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
-index b87af5915c..cb3037039e 100644
+index b87af591..cb303703 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/sql/ast/OutFileClause.java
 @@ -187,6 +187,10 @@ public class OutFileClause implements ParseNode {
@@ -414,7 +415,7 @@ index b87af5915c..cb3037039e 100644
          return brokerDesc;
      }
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
-index b21cf65642..e3a251e04b 100644
+index b21cf656..e3a251e0 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/FilesFunctionPrivilegeTest.java
 @@ -31,12 +31,19 @@ import org.mockito.MockedStatic;
@@ -469,7 +470,7 @@ index b21cf65642..e3a251e04b 100644
  }
 diff --git a/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 new file mode 100644
-index 0000000000..0fd86bb283
+index 00000000..0fd86bb2
 --- /dev/null
 +++ b/fe/fe-core/src/test/java/com/starrocks/authorization/ServerStorageIdentityCheckTest.java
 @@ -0,0 +1,210 @@
@@ -684,10 +685,10 @@ index 0000000000..0fd86bb283
 +    }
 +}
 diff --git a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-index fa5c18a939..e58b369fe6 100644
+index 4f985ea1..88d1c9b9 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/sql/analyzer/PrivilegeCheckerTest.java
-@@ -2308,11 +2308,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -2315,11 +2315,13 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
              ));
          }
          // create load & check table privilege
@@ -704,7 +705,7 @@ index fa5c18a939..e58b369fe6 100644
                  "PROPERTIES ('timeout' = '3600');";
          verifyGrantRevoke(
                  createSql,
-@@ -2425,9 +2427,11 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
+@@ -2432,9 +2434,11 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
      public void testExportStmt() throws Exception {
  
          mockBroker();
@@ -719,7 +720,7 @@ index fa5c18a939..e58b369fe6 100644
                  "Access denied; you need (at least one of) the EXPORT privilege(s) on TABLE tbl1 for this operation";
          verifyGrantRevoke(
 diff --git a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
-index b9cf57518a..5ff74c88eb 100644
+index 4a195128..fa0c3b87 100644
 --- a/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 +++ b/fe/fe-spi/src/main/java/com/starrocks/common/ErrorCode.java
 @@ -276,14 +276,18 @@ public enum ErrorCode {
@@ -744,5 +745,5 @@ index b9cf57518a..5ff74c88eb 100644
      /**
       * 5300 - 5399: Lock and Transaction
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 

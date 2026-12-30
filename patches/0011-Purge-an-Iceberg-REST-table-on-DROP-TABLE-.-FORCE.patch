@@ -1,7 +1,7 @@
-From 720f00feb76e76afc97d832e9f413b6c39e60fc0 Mon Sep 17 00:00:00 2001
+From 905bfe1fa03af6f4346f76874ba626bc330d9432 Mon Sep 17 00:00:00 2001
 From: egret <noreply@egret.local>
 Date: Fri, 27 Nov 2026 15:00:44 +0700
-Subject: [PATCH 11/17] Purge an Iceberg REST table on DROP TABLE ... FORCE
+Subject: [PATCH] Purge an Iceberg REST table on DROP TABLE ... FORCE
 
 IcebergRESTCatalog#dropTable ignored its purge argument and always called
 RESTSessionCatalog#dropTable, so DROP TABLE ... FORCE sent DELETE .../tables/<t>
@@ -20,7 +20,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 67 insertions(+), 5 deletions(-)
 
 diff --git a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
-index f0c9cc91e6..b7fbce2e6a 100644
+index ef734aab..8f3f1b0a 100644
 --- a/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
 +++ b/fe/fe-core/src/main/java/com/starrocks/connector/iceberg/rest/IcebergRESTCatalog.java
 @@ -392,12 +392,20 @@ public class IcebergRESTCatalog implements IcebergCatalog {
@@ -49,7 +49,7 @@ index f0c9cc91e6..b7fbce2e6a 100644
      }
  
 diff --git a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
-index 6d12f62849..8124aab1b2 100644
+index 6d12f628..8124aab1 100644
 --- a/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
 +++ b/fe/fe-core/src/test/java/com/starrocks/connector/iceberg/IcebergRESTCatalogTest.java
 @@ -45,6 +45,7 @@ import mockit.Expectations;
@@ -128,5 +128,5 @@ index 6d12f62849..8124aab1b2 100644
 +    }
  }
 -- 
-2.50.1 (Apple Git-155)
+2.53.0
 
